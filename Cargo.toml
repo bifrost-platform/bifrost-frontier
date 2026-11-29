@@ -73,9 +73,10 @@ derive_more = "1.0"
 environmental = { version = "1.1.4", default-features = false }
 ethereum = { version = "0.18.2", default-features = false }
 ethereum-types = { version = "0.15", default-features = false }
-evm = { git = "https://github.com/rust-ethereum/evm.git", branch = "v0.x", default-features = false }
-evm-gasometer = { git = "https://github.com/rust-ethereum/evm.git", branch = "v0.x", default-features = false }
-evm-runtime = { git = "https://github.com/rust-ethereum/evm.git", branch = "v0.x", default-features = false }
+# evm-legacy v0.44.0 (fix for GHSA-8472-xh35-8xv3); pinned by rev, the 0.x line is maintained only in evm-legacy
+evm = { package = "evm-legacy", git = "https://github.com/rust-ethereum/evm-legacy.git", rev = "380fecba1f4a0194d70fd579b9f2b442cbf2183b", default-features = false }
+evm-gasometer = { git = "https://github.com/rust-ethereum/evm-legacy.git", rev = "380fecba1f4a0194d70fd579b9f2b442cbf2183b", default-features = false }
+evm-runtime = { git = "https://github.com/rust-ethereum/evm-legacy.git", rev = "380fecba1f4a0194d70fd579b9f2b442cbf2183b", default-features = false }
 futures = "0.3.31"
 hash-db = { version = "0.16.0", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
