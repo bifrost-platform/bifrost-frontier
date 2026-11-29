@@ -2922,9 +2922,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "evm"
-version = "0.43.4"
-source = "git+https://github.com/rust-ethereum/evm.git?branch=v0.x#a656db9050c65170b050360c3fa66c0fd8bf226a"
+name = "evm-core"
+version = "0.44.0"
+source = "git+https://github.com/rust-ethereum/evm-legacy.git?rev=380fecba1f4a0194d70fd579b9f2b442cbf2183b#380fecba1f4a0194d70fd579b9f2b442cbf2183b"
+dependencies = [
+ "parity-scale-codec",
+ "primitive-types",
+ "scale-info",
+ "serde",
+]
+
+[[package]]
+name = "evm-gasometer"
+version = "0.44.0"
+source = "git+https://github.com/rust-ethereum/evm-legacy.git?rev=380fecba1f4a0194d70fd579b9f2b442cbf2183b#380fecba1f4a0194d70fd579b9f2b442cbf2183b"
+dependencies = [
+ "environmental",
+ "evm-core",
+ "evm-runtime",
+ "primitive-types",
+]
+
+[[package]]
+name = "evm-legacy"
+version = "0.44.0"
+source = "git+https://github.com/rust-ethereum/evm-legacy.git?rev=380fecba1f4a0194d70fd579b9f2b442cbf2183b#380fecba1f4a0194d70fd579b9f2b442cbf2183b"
 dependencies = [
  "auto_impl",
  "environmental",
@@ -2942,31 +2964,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "evm-core"
-version = "0.43.0"
-source = "git+https://github.com/rust-ethereum/evm.git?branch=v0.x#a656db9050c65170b050360c3fa66c0fd8bf226a"
-dependencies = [
- "parity-scale-codec",
- "primitive-types",
- "scale-info",
- "serde",
-]
-
-[[package]]
-name = "evm-gasometer"
-version = "0.43.0"
-source = "git+https://github.com/rust-ethereum/evm.git?branch=v0.x#a656db9050c65170b050360c3fa66c0fd8bf226a"
-dependencies = [
- "environmental",
- "evm-core",
- "evm-runtime",
- "primitive-types",
-]
-
-[[package]]
 name = "evm-runtime"
-version = "0.43.0"
-source = "git+https://github.com/rust-ethereum/evm.git?branch=v0.x#a656db9050c65170b050360c3fa66c0fd8bf226a"
+version = "0.44.0"
+source = "git+https://github.com/rust-ethereum/evm-legacy.git?rev=380fecba1f4a0194d70fd579b9f2b442cbf2183b#380fecba1f4a0194d70fd579b9f2b442cbf2183b"
 dependencies = [
  "auto_impl",
  "environmental",
@@ -2980,8 +2980,8 @@ name = "evm-tracer"
 version = "0.1.0"
 dependencies = [
  "ethereum-types",
- "evm",
  "evm-gasometer",
+ "evm-legacy",
  "evm-runtime",
  "fp-evm",
  "fp-ext",
@@ -3196,7 +3196,7 @@ version = "2.0.0-dev"
 dependencies = [
  "ethereum",
  "ethereum-types",
- "evm",
+ "evm-legacy",
  "fc-api",
  "fc-db",
  "fc-mapping-sync",
@@ -3610,7 +3610,7 @@ name = "fp-evm"
 version = "3.0.0-dev"
 dependencies = [
  "environmental",
- "evm",
+ "evm-legacy",
  "frame-support",
  "num_enum",
  "parity-scale-codec",
@@ -3666,8 +3666,8 @@ dependencies = [
  "environmental",
  "ethereum",
  "ethereum-types",
- "evm",
  "evm-gasometer",
+ "evm-legacy",
  "evm-runtime",
  "parity-scale-codec",
  "sp-runtime-interface",
@@ -4340,7 +4340,7 @@ name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
- "evm",
+ "evm-legacy",
  "frame-system",
  "frontier-template-runtime",
  "hex",
@@ -7422,7 +7422,7 @@ version = "4.0.0-dev"
 dependencies = [
  "ethereum",
  "ethereum-types",
- "evm",
+ "evm-legacy",
  "fp-consensus",
  "fp-ethereum",
  "fp-evm",
@@ -7452,7 +7452,7 @@ dependencies = [
  "cumulus-primitives-storage-weight-reclaim",
  "environmental",
  "ethereum",
- "evm",
+ "evm-legacy",
  "fp-account",
  "fp-evm",
  "frame-benchmarking",
@@ -7669,7 +7669,7 @@ dependencies = [
 name = "pallet-evm-test-vector-support"
 version = "1.0.0-dev"
 dependencies = [
- "evm",
+ "evm-legacy",
  "fp-evm",
  "hex",
  "serde",
@@ -8804,7 +8804,7 @@ version = "0.1.0"
 dependencies = [
  "derive_more 1.0.0",
  "environmental",
- "evm",
+ "evm-legacy",
  "fp-evm",
  "frame-support",
  "frame-system",
@@ -8848,7 +8848,7 @@ dependencies = [
 name = "precompile-utils-tests-external"
 version = "0.1.0"
 dependencies = [
- "evm",
+ "evm-legacy",
  "fp-evm",
  "frame-support",
  "frame-system",
