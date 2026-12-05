@@ -115,6 +115,7 @@ where
 			telemetry.as_ref().map(|(_, telemetry)| telemetry.handle()),
 			executor,
 			true,
+			Vec::new(),
 		)?;
 	let client = Arc::new(client);
 
@@ -363,6 +364,7 @@ where
 			client: client.clone(),
 			transaction_pool: transaction_pool.clone(),
 			spawn_handle: task_manager.spawn_handle(),
+			spawn_essential_handle: task_manager.spawn_essential_handle(),
 			import_queue,
 			block_announce_validator_builder: None,
 			warp_sync_config,
@@ -407,6 +409,9 @@ where
 	// Everytime a new subscription is created, a new mpsc channel is added to the sink pool.
 	// The MappingSyncWorker sends through the channel on block import and the subscription emits a notification to the subscriber on receiving a message through this channel.
 	// This way we avoid race conditions when using native substrate block import notification stream.
+	fc_mapping_sync::set_max_pending_notifications_per_subscriber(
+		eth_config.pubsub_max_pending_notifications,
+	);
 	let pubsub_notification_sinks: fc_mapping_sync::EthereumBlockNotificationSinks<
 		fc_mapping_sync::EthereumBlockNotification<B>,
 	> = Default::default();
@@ -428,6 +433,7 @@ where
 		let logs_request_timeout = eth_config.logs_request_timeout;
 		let execute_gas_limit_multiplier = eth_config.execute_gas_limit_multiplier;
 		let state_override_max_storage_keys = eth_config.state_override_max_storage_keys;
+		let rpc_allow_unprotected_txs = eth_config.rpc_allow_unprotected_txs;
 		let filter_pool = filter_pool.clone();
 		let frontier_backend = frontier_backend.clone();
 		let pubsub_notification_sinks = pubsub_notification_sinks.clone();
@@ -479,6 +485,10 @@ where
 				fee_history_cache_limit,
 				execute_gas_limit_multiplier,
 				state_override_max_storage_keys,
+				logs_journal_config: crate::rpc::LogsJournalConfig::from_max_total_bytes(
+					eth_config.logs_journal_max_total_bytes,
+				),
+				rpc_allow_unprotected_txs,
 				forced_parent_hashes: None,
 				pending_create_inherent_data_providers,
 			};
@@ -500,6 +510,16 @@ where
 			.map_err(Into::into)
 		})
 	};
+
+	// Derive state_pruning_blocks from the node's --state-pruning so the mapping-sync
+	// worker can skip past pruned blocks during catch-up (KV backend only).
+	let state_pruning_blocks = config.state_pruning.as_ref().and_then(|mode| {
+		if let sc_service::PruningMode::Constrained(c) = mode {
+			c.max_blocks.map(u64::from)
+		} else {
+			None
+		}
+	});
 
 	let _rpc_handlers = sc_service::spawn_tasks(sc_service::SpawnTasksParams {
 		config,
@@ -526,6 +546,7 @@ where
 		storage_override,
 		fee_history_cache,
 		fee_history_cache_limit,
+		state_pruning_blocks,
 		sync_service.clone(),
 		pubsub_notification_sinks,
 	)

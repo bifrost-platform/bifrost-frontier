@@ -22,8 +22,6 @@ pub use evm::backend::Basic as Account;
 use frame_support::{sp_runtime::traits::UniqueSaturatedInto, weights::Weight};
 use sp_core::{H160, H256, U256};
 
-use crate::MAX_TRANSACTION_GAS_LIMIT;
-
 #[derive(Debug)]
 pub struct CheckEvmTransactionInput {
 	pub chain_id: Option<u64>,
@@ -43,6 +41,7 @@ pub struct CheckEvmTransactionInput {
 pub struct CheckEvmTransactionConfig<'config> {
 	pub evm_config: &'config evm::Config,
 	pub block_gas_limit: U256,
+	pub transaction_gas_limit: Option<U256>,
 	pub base_fee: U256,
 	pub chain_id: u64,
 	pub is_transactional: bool,
@@ -55,6 +54,7 @@ pub struct CheckEvmTransactionConfig<'config> {
 	/// This should only be true for protocol operations like fee token setup,
 	/// NOT for ERC20 fee users (who must still provide valid gas price).
 	pub is_feeless: bool,
+	pub allow_unprotected_txs: bool,
 }
 
 #[derive(Debug)]
@@ -114,7 +114,7 @@ pub enum TransactionValidationError {
 	UnknownError,
 	/// EIP-7825: Transaction gas limit exceeds per-transaction cap
 	///
-	/// The transaction gas limit exceeds the EIP-7825 per-transaction cap of 16,777,216 (2^24).
+	/// The transaction gas limit exceeds the configured per-transaction cap.
 	/// This cap is independent of the block gas limit and applies to all transactions.
 	TransactionGasLimitExceedsCap,
 }
@@ -153,10 +153,16 @@ impl<'config, E: From<TransactionValidationError>> CheckEvmTransaction<'config, 
 
 	pub fn with_chain_id(&self) -> Result<&Self, E> {
 		// Chain id matches the one in the signature.
-		if let Some(chain_id) = self.transaction.chain_id {
-			if chain_id != self.config.chain_id {
-				return Err(TransactionValidationError::InvalidChainId.into());
+		match self.transaction.chain_id {
+			Some(chain_id) => {
+				if chain_id != self.config.chain_id {
+					return Err(TransactionValidationError::InvalidChainId.into());
+				}
 			}
+			None if self.config.is_transactional && !self.config.allow_unprotected_txs => {
+				return Err(TransactionValidationError::InvalidChainId.into())
+			}
+			None => {}
 		}
 		Ok(self)
 	}
@@ -293,9 +299,11 @@ impl<'config, E: From<TransactionValidationError>> CheckEvmTransaction<'config, 
 				return Err(TransactionValidationError::GasLimitExceedsBlockLimit.into());
 			}
 
-			// EIP-7825: Transaction gas limit is within the protocol cap.
-			if self.transaction.gas_limit > MAX_TRANSACTION_GAS_LIMIT {
-				return Err(TransactionValidationError::TransactionGasLimitExceedsCap.into());
+			// Transaction gas limit is within the configured per-transaction cap.
+			if let Some(transaction_gas_limit) = self.config.transaction_gas_limit {
+				if self.transaction.gas_limit > transaction_gas_limit {
+					return Err(TransactionValidationError::TransactionGasLimitExceedsCap.into());
+				}
 			}
 		}
 
@@ -341,6 +349,7 @@ impl<'config, E: From<TransactionValidationError>> CheckEvmTransaction<'config, 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::MAX_TRANSACTION_GAS_LIMIT;
 
 	#[derive(Debug, PartialEq)]
 	pub enum TestError {
@@ -391,9 +400,11 @@ mod tests {
 
 	struct TestCase {
 		pub blockchain_gas_limit: U256,
+		pub transaction_gas_limit: Option<U256>,
 		pub blockchain_base_fee: U256,
 		pub blockchain_chain_id: u64,
 		pub is_transactional: bool,
+		pub allow_unprotected_txs: bool,
 		pub chain_id: Option<u64>,
 		pub nonce: U256,
 		pub gas_limit: U256,
@@ -409,9 +420,11 @@ mod tests {
 		fn default() -> Self {
 			TestCase {
 				blockchain_gas_limit: U256::max_value(),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				blockchain_base_fee: U256::from(1_000_000_000u128),
 				blockchain_chain_id: 42u64,
 				is_transactional: true,
+				allow_unprotected_txs: false,
 				chain_id: Some(42u64),
 				nonce: U256::zero(),
 				gas_limit: U256::from(21_000u64),
@@ -428,9 +441,11 @@ mod tests {
 	fn test_env<'config>(input: TestCase) -> CheckEvmTransaction<'config, TestError> {
 		let TestCase {
 			blockchain_gas_limit,
+			transaction_gas_limit,
 			blockchain_base_fee,
 			blockchain_chain_id,
 			is_transactional,
+			allow_unprotected_txs,
 			chain_id,
 			nonce,
 			gas_limit,
@@ -445,11 +460,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: blockchain_gas_limit,
+				transaction_gas_limit,
 				base_fee: blockchain_base_fee,
 				chain_id: blockchain_chain_id,
 				is_transactional,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs,
 			},
 			CheckEvmTransactionInput {
 				chain_id,
@@ -517,6 +534,18 @@ mod tests {
 	fn transaction_invalid_chain_id<'config>() -> CheckEvmTransaction<'config, TestError> {
 		test_env(TestCase {
 			chain_id: Some(555u64),
+			..Default::default()
+		})
+	}
+
+	fn transaction_without_chain_id<'config>(
+		is_transactional: bool,
+		allow_unprotected_txs: bool,
+	) -> CheckEvmTransaction<'config, TestError> {
+		test_env(TestCase {
+			is_transactional,
+			allow_unprotected_txs,
+			chain_id: None,
 			..Default::default()
 		})
 	}
@@ -748,6 +777,28 @@ mod tests {
 		assert_eq!(res.unwrap_err(), TestError::InvalidChainId);
 	}
 
+	#[test]
+	fn validate_chain_id_none_transactional_fails_by_default() {
+		let test = transaction_without_chain_id(true, false);
+		let res = test.with_chain_id();
+		assert!(res.is_err());
+		assert_eq!(res.unwrap_err(), TestError::InvalidChainId);
+	}
+
+	#[test]
+	fn validate_chain_id_none_transactional_succeeds_when_allowed() {
+		let test = transaction_without_chain_id(true, true);
+		let res = test.with_chain_id();
+		assert!(res.is_ok());
+	}
+
+	#[test]
+	fn validate_chain_id_none_non_transactional_succeeds() {
+		let test = transaction_without_chain_id(false, false);
+		let res = test.with_chain_id();
+		assert!(res.is_ok());
+	}
+
 	// Valid max fee per gas succeeds.
 	#[test]
 	fn validate_base_fee_succeeds() {
@@ -965,11 +1016,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(1_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1004,11 +1057,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(1_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1043,11 +1098,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(1_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1077,11 +1134,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(1_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1112,11 +1171,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(30_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1146,11 +1207,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(30_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1175,17 +1238,32 @@ mod tests {
 	}
 
 	#[test]
+	fn validate_transaction_gas_limit_cap_none_allows_above_eip7825_cap() {
+		let validator = test_env(TestCase {
+			blockchain_gas_limit: U256::from(30_000_000u64),
+			transaction_gas_limit: None,
+			gas_limit: MAX_TRANSACTION_GAS_LIMIT + 1,
+			..Default::default()
+		});
+
+		let res = validator.validate_common();
+		assert!(res.is_ok());
+	}
+
+	#[test]
 	fn validate_eip7825_standard_transfer_gas_limit_succeeds() {
 		// Transaction well under cap should pass
 		let validator = CheckEvmTransaction::<TestError>::new(
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(30_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1215,11 +1293,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(50_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: true,
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
@@ -1251,11 +1331,13 @@ mod tests {
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
 				block_gas_limit: U256::from(50_000_000u64),
+				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
 				is_transactional: false, // Non-transactional (dry-run)
 				is_zero_balance_callable: false,
 				is_feeless: false,
+				allow_unprotected_txs: false,
 			},
 			CheckEvmTransactionInput {
 				chain_id: Some(42u64),
