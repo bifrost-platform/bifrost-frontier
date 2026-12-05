@@ -20,6 +20,11 @@
 use super::*;
 use fp_evm::{TransactionValidationError, MAX_TRANSACTION_GAS_LIMIT};
 
+/// The cap configured in the mock runtime.
+fn cap() -> U256 {
+	crate::mock::TransactionGasLimit::get().unwrap()
+}
+
 /// Helper function to create a legacy transaction with a specific gas limit
 fn legacy_transaction_with_gas_limit(
 	nonce: U256,
@@ -65,7 +70,7 @@ fn eip7825_transaction_at_exactly_cap_succeeds() {
 		// Transaction at exactly the EIP-7825 cap should pass validation
 		let transaction = legacy_transaction_with_gas_limit(
 			U256::zero(),
-			MAX_TRANSACTION_GAS_LIMIT, // Exactly at cap (16,777,216)
+			cap(), // Exactly at cap
 			bob.address,
 			U256::from(1000),
 		)
@@ -91,7 +96,7 @@ fn eip7825_transaction_exceeds_cap_by_one_fails() {
 		// Transaction exceeding cap by 1 gas should fail
 		let transaction = legacy_transaction_with_gas_limit(
 			U256::zero(),
-			MAX_TRANSACTION_GAS_LIMIT + 1, // 1 over cap
+			cap() + 1, // 1 over cap
 			bob.address,
 			U256::from(1000),
 		)
@@ -151,7 +156,7 @@ fn eip7825_transaction_well_over_cap_fails() {
 		// Transaction with gas limit nearly double the cap should fail
 		let transaction = legacy_transaction_with_gas_limit(
 			U256::zero(),
-			U256::from(30_000_000u64), // Nearly double the 16,777,216 cap
+			U256::from(30_000_000u64), // Nearly double the mock cap (2^24)
 			bob.address,
 			U256::from(1000),
 		)
@@ -185,7 +190,7 @@ fn eip7825_eip1559_transaction_exceeds_cap_fails() {
 		// EIP-1559 transaction exceeding cap should also fail
 		let transaction = eip1559_transaction_with_gas_limit(
 			U256::zero(),
-			MAX_TRANSACTION_GAS_LIMIT + 1,
+			cap() + 1,
 			bob.address,
 			U256::from(1000),
 		)
@@ -219,7 +224,7 @@ fn eip7825_block_validation_rejects_exceeding_cap() {
 		// Transaction exceeding cap should fail block validation
 		let transaction = legacy_transaction_with_gas_limit(
 			U256::zero(),
-			MAX_TRANSACTION_GAS_LIMIT + 1,
+			cap() + 1,
 			bob.address,
 			U256::from(1000),
 		)
@@ -246,7 +251,6 @@ fn eip7825_block_validation_rejects_exceeding_cap() {
 
 #[test]
 fn eip7825_constant_value_is_correct() {
-	// Verify the constant is correctly set to 2^24
-	assert_eq!(MAX_TRANSACTION_GAS_LIMIT, U256::from(16_777_216u64));
-	assert_eq!(MAX_TRANSACTION_GAS_LIMIT, U256::from(1u64 << 24));
+	// Bifrost raises the EIP-7825 cap from 2^24 to 60M.
+	assert_eq!(MAX_TRANSACTION_GAS_LIMIT, U256::from(60_000_000u64));
 }

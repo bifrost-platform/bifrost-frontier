@@ -25,7 +25,8 @@ use ethereum::{
 use rlp::RlpStream;
 // Substrate
 use frame_support::{derive_impl, parameter_types, traits::FindAuthor, ConsensusEngineId};
-use sp_core::{hashing::keccak_256, H160, H256, U256};
+use sp_core::{H160, H256, U256};
+use sp_crypto_hashing::keccak_256;
 use sp_runtime::{
 	traits::{Dispatchable, IdentityLookup},
 	AccountId32, BuildStorage,
@@ -90,7 +91,8 @@ impl FindAuthor<H160> for FindAuthorTruncated {
 parameter_types! {
 	pub const TransactionByteFee: u64 = 1;
 	pub const GasLimitStorageGrowthRatio: u64 = 366;
-	pub TransactionGasLimit: Option<U256> = Some(fp_evm::MAX_TRANSACTION_GAS_LIMIT);
+	// Below fp_evm::MAX_TRANSACTION_GAS_LIMIT (60M) so cap tests fit the mock block weight.
+	pub TransactionGasLimit: Option<U256> = Some(U256::from(1u64 << 24));
 	pub static AllowUnprotectedTxs: bool = false;
 	// Alice is allowed to create contracts via CREATE and CALL(CREATE)
 	pub AllowedAddressesCreate: Vec<H160> = vec![H160::from_str("0x1a642f0e3c3af545e7acbd38b07251b3990914f1").expect("alice address")];

@@ -1170,7 +1170,7 @@ mod tests {
 		let validator = CheckEvmTransaction::<TestError>::new(
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
-				block_gas_limit: U256::from(30_000_000u64),
+				block_gas_limit: MAX_TRANSACTION_GAS_LIMIT * 3,
 				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
@@ -1206,7 +1206,7 @@ mod tests {
 		let validator = CheckEvmTransaction::<TestError>::new(
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
-				block_gas_limit: U256::from(30_000_000u64),
+				block_gas_limit: MAX_TRANSACTION_GAS_LIMIT * 3,
 				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
@@ -1240,7 +1240,7 @@ mod tests {
 	#[test]
 	fn validate_transaction_gas_limit_cap_none_allows_above_eip7825_cap() {
 		let validator = test_env(TestCase {
-			blockchain_gas_limit: U256::from(30_000_000u64),
+			blockchain_gas_limit: MAX_TRANSACTION_GAS_LIMIT * 3,
 			transaction_gas_limit: None,
 			gas_limit: MAX_TRANSACTION_GAS_LIMIT + 1,
 			..Default::default()
@@ -1292,7 +1292,7 @@ mod tests {
 		let validator = CheckEvmTransaction::<TestError>::new(
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
-				block_gas_limit: U256::from(50_000_000u64),
+				block_gas_limit: MAX_TRANSACTION_GAS_LIMIT * 3,
 				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
@@ -1306,7 +1306,7 @@ mod tests {
 				to: Some(H160::default()),
 				input: vec![],
 				nonce: U256::zero(),
-				gas_limit: U256::from(30_000_000u64), // Nearly double the cap
+				gas_limit: MAX_TRANSACTION_GAS_LIMIT * 2 - 1, // Nearly double the cap
 				gas_price: None,
 				max_fee_per_gas: Some(U256::from(1_000_000_000u128)),
 				max_priority_fee_per_gas: Some(U256::from(1_000_000_000u128)),
@@ -1330,7 +1330,7 @@ mod tests {
 		let validator = CheckEvmTransaction::<TestError>::new(
 			CheckEvmTransactionConfig {
 				evm_config: &crate::EVM_CONFIG,
-				block_gas_limit: U256::from(50_000_000u64),
+				block_gas_limit: MAX_TRANSACTION_GAS_LIMIT * 3,
 				transaction_gas_limit: Some(MAX_TRANSACTION_GAS_LIMIT),
 				base_fee: U256::from(1_000_000_000u128),
 				chain_id: 42u64,
@@ -1344,7 +1344,7 @@ mod tests {
 				to: Some(H160::default()),
 				input: vec![],
 				nonce: U256::zero(),
-				gas_limit: U256::from(30_000_000u64), // Exceeds cap but should pass
+				gas_limit: MAX_TRANSACTION_GAS_LIMIT + 1, // Exceeds cap but should pass
 				gas_price: None,
 				max_fee_per_gas: Some(U256::from(1_000_000_000u128)),
 				max_priority_fee_per_gas: Some(U256::from(1_000_000_000u128)),
