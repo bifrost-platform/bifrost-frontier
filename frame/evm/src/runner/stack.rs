@@ -931,6 +931,7 @@ fn create_force_address(
 			None, // weight_limit
 			None, // proof_size_base_cost
 			measured_proof_size_before,
+			None, // state_override
 		);
 
 		// Rollback all state changes (including nonce increment from transact_call)
@@ -976,6 +977,7 @@ fn create_force_address(
 			None, // weight_limit
 			None, // proof_size_base_cost
 			measured_proof_size_before,
+			None, // state_override
 		);
 
 		// Restore nonce: transact_call incremented it, but this is an internal call

@@ -70,7 +70,7 @@ pub fn new_partial<B, RA, HF, BIQ>(
 		FullBackend<B>,
 		FullSelectChain<B>,
 		BasicQueue<B>,
-		sc_transaction_pool::TransactionPoolHandle<B, FullClient<B, RA, HF>>,
+		sc_transaction_pool::TransactionPoolHandle<B>,
 		(
 			Option<Telemetry>,
 			BoxBlockImport<B>,
@@ -357,7 +357,7 @@ where
 		Some(WarpSyncConfig::WithProvider(warp_sync))
 	};
 
-	let (network, system_rpc_tx, tx_handler_controller, sync_service) =
+	let (network, system_rpc_tx, tx_handler_controller, sync_service, _bitswap_handle) =
 		sc_service::build_network(sc_service::BuildNetworkParams {
 			config: &config,
 			net_config,
@@ -370,6 +370,7 @@ where
 			warp_sync_config,
 			block_relay: None,
 			metrics,
+			gap_sync_body_policy: None,
 		})?;
 
 	if config.offchain_worker.enabled {
@@ -673,7 +674,7 @@ fn run_manual_seal_authorship<B, RA, HF>(
 	eth_config: &EthConfiguration,
 	sealing: Sealing,
 	client: Arc<FullClient<B, RA, HF>>,
-	transaction_pool: Arc<TransactionPoolHandle<B, FullClient<B, RA, HF>>>,
+	transaction_pool: Arc<TransactionPoolHandle<B>>,
 	select_chain: FullSelectChain<B>,
 	block_import: BoxBlockImport<B>,
 	task_manager: &TaskManager,

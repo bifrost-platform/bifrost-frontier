@@ -32,7 +32,7 @@ use sc_client_api::backend::{Backend, StorageProvider};
 use sc_transaction_pool_api::{InPoolTransaction, TransactionPool};
 use sp_api::ProvideRuntimeApi;
 use sp_blockchain::HeaderBackend;
-use sp_core::hashing::keccak_256;
+use sp_crypto_hashing::keccak_256;
 use sp_runtime::{
 	generic::BlockId,
 	traits::{Block as BlockT, NumberFor, One, Saturating, UniqueSaturatedInto},
@@ -46,7 +46,7 @@ use crate::{
 	LogsJournalError,
 };
 
-pub struct EthFilter<B: BlockT, C, BE, P> {
+pub struct EthFilter<B: BlockT, C, BE, P: ?Sized> {
 	client: Arc<C>,
 	backend: Arc<dyn fc_api::Backend<B>>,
 	pool: Arc<P>,
@@ -60,7 +60,7 @@ pub struct EthFilter<B: BlockT, C, BE, P> {
 	_marker: PhantomData<BE>,
 }
 
-impl<B: BlockT, C, BE, P: TransactionPool> EthFilter<B, C, BE, P> {
+impl<B: BlockT, C, BE, P: TransactionPool + ?Sized> EthFilter<B, C, BE, P> {
 	pub fn new(
 		client: Arc<C>,
 		backend: Arc<dyn fc_api::Backend<B>>,
@@ -89,7 +89,7 @@ impl<B: BlockT, C, BE, P: TransactionPool> EthFilter<B, C, BE, P> {
 	}
 }
 
-impl<B, C, BE, P> EthFilter<B, C, BE, P>
+impl<B, C, BE, P: ?Sized> EthFilter<B, C, BE, P>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,
@@ -201,7 +201,7 @@ where
 }
 
 #[async_trait]
-impl<B, C, BE, P> EthFilterApiServer for EthFilter<B, C, BE, P>
+impl<B, C, BE, P: ?Sized> EthFilterApiServer for EthFilter<B, C, BE, P>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,

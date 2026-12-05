@@ -64,7 +64,7 @@ pub struct TransactionStatus {
 	Eq,
 	PartialEq,
 	Default,
-	RuntimeDebug,
+	Debug,
 	Encode,
 	Decode,
 	DecodeWithMemTracking,

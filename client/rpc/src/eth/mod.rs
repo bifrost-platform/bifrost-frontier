@@ -44,7 +44,7 @@ use sc_transaction_pool_api::TransactionPool;
 use sp_api::{CallApiAt, ProvideRuntimeApi};
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
-use sp_core::hashing::keccak_256;
+use sp_crypto_hashing::keccak_256;
 use sp_inherents::CreateInherentDataProviders;
 use sp_runtime::traits::{Block as BlockT, UniqueSaturatedInto};
 // Frontier
@@ -76,7 +76,7 @@ impl<B: BlockT, C> EthConfig<B, C> for () {
 const LATEST_READABLE_SCAN_LIMIT: u64 = 128;
 
 /// Eth API implementation.
-pub struct Eth<B: BlockT, C, P, CT, BE, CIDP, EC> {
+pub struct Eth<B: BlockT, C, P: ?Sized, CT, BE, CIDP, EC> {
 	pool: Arc<P>,
 	client: Arc<C>,
 	convert_transaction: Option<CT>,
@@ -173,7 +173,7 @@ where
 	Ok(Some(canonical_hash))
 }
 
-impl<B, C, P, CT, BE, CIDP, EC> Eth<B, C, P, CT, BE, CIDP, EC>
+impl<B, C, P: ?Sized, CT, BE, CIDP, EC> Eth<B, C, P, CT, BE, CIDP, EC>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,
@@ -508,7 +508,7 @@ where
 	}
 }
 
-impl<B, C, P, CT, BE, CIDP, EC> Eth<B, C, P, CT, BE, CIDP, EC>
+impl<B, C, P: ?Sized, CT, BE, CIDP, EC> Eth<B, C, P, CT, BE, CIDP, EC>
 where
 	B: BlockT,
 	EC: EthConfig<B, C>,
@@ -563,7 +563,7 @@ where
 }
 
 #[async_trait]
-impl<B, C, P, CT, BE, CIDP, EC> EthApiServer for Eth<B, C, P, CT, BE, CIDP, EC>
+impl<B, C, P: ?Sized, CT, BE, CIDP, EC> EthApiServer for Eth<B, C, P, CT, BE, CIDP, EC>
 where
 	B: BlockT,
 	C: CallApiAt<B> + ProvideRuntimeApi<B>,

@@ -603,6 +603,15 @@ mod tests {
 		fn is_eip1559(&self, _at: H256) -> bool {
 			false
 		}
+
+		fn fee_payment_info(
+			&self,
+			_at: H256,
+			_who: H160,
+			_tx_index: u32,
+		) -> Option<fp_rpc::FeePaymentInfo> {
+			None
+		}
 	}
 
 	fn make_ethereum_block(seed: u64) -> ethereum::BlockV3 {

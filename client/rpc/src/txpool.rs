@@ -26,7 +26,7 @@ use serde::Serialize;
 use sc_transaction_pool_api::{InPoolTransaction, TransactionPool};
 use sp_api::ProvideRuntimeApi;
 use sp_blockchain::HeaderBackend;
-use sp_core::hashing::keccak_256;
+use sp_crypto_hashing::keccak_256;
 use sp_runtime::traits::Block as BlockT;
 // Frontier
 use fc_rpc_core::{
@@ -42,13 +42,13 @@ struct TxPoolTransactions {
 	future: Vec<EthereumTransaction>,
 }
 
-pub struct TxPool<B, C, P> {
+pub struct TxPool<B, C, P: ?Sized> {
 	client: Arc<C>,
 	pool: Arc<P>,
 	_marker: PhantomData<B>,
 }
 
-impl<B, C, P: TransactionPool> Clone for TxPool<B, C, P> {
+impl<B, C, P: TransactionPool + ?Sized> Clone for TxPool<B, C, P> {
 	fn clone(&self) -> Self {
 		Self {
 			client: self.client.clone(),
@@ -58,7 +58,7 @@ impl<B, C, P: TransactionPool> Clone for TxPool<B, C, P> {
 	}
 }
 
-impl<B, C, P> TxPool<B, C, P>
+impl<B, C, P: ?Sized> TxPool<B, C, P>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,
@@ -133,7 +133,7 @@ where
 	}
 }
 
-impl<B, C, P: TransactionPool> TxPool<B, C, P> {
+impl<B, C, P: TransactionPool + ?Sized> TxPool<B, C, P> {
 	pub fn new(client: Arc<C>, pool: Arc<P>) -> Self {
 		Self {
 			client,
@@ -143,7 +143,7 @@ impl<B, C, P: TransactionPool> TxPool<B, C, P> {
 	}
 }
 
-impl<B, C, P> TxPoolApiServer for TxPool<B, C, P>
+impl<B, C, P: ?Sized> TxPoolApiServer for TxPool<B, C, P>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,

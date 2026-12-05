@@ -19,7 +19,7 @@ use ethereum_types::H256;
 use jsonrpsee::core::RpcResult;
 use target_info::Target;
 // Substrate
-use sp_core::keccak_256;
+use sp_crypto_hashing::keccak_256;
 // Frontier
 use fc_rpc_core::{types::Bytes, Web3ApiServer};
 
