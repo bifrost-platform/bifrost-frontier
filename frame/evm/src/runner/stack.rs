@@ -55,7 +55,7 @@ use crate::{
 	runner::Runner as RunnerT, AccountCodes, AccountCodesMetadata, AccountProvider,
 	AccountStorages, AddressMapping, BalanceOf, BlockHashMapping, Config, EnsureCreateOrigin,
 	Error, Event, FeeCalculator, FeelessCallFilter, OnChargeEVMTransaction, OnCreate, Pallet,
-	RunnerError,
+	RunnerError, StateOverrideResets, StateOverrideWrites,
 };
 
 #[cfg(feature = "forbid-evm-reentrancy")]
@@ -1120,12 +1120,11 @@ pub struct SubstrateStackState<'vicinity, 'config, T> {
 	/// reads are served exclusively from the per-address map (missing slots return zero)
 	/// instead of the on-chain trie. An entry with an empty inner map represents a full
 	/// wipe (Geth-style `"state": {}`).
+	///
+	/// Read-only: writes to these accounts and their resets go to [`StateOverrideWrites`] and
+	/// [`StateOverrideResets`], so call frames roll them back with their storage transaction
+	/// (Geth StateDB snapshot parity) without copying this map on every `enter`.
 	state_override: BTreeMap<H160, BTreeMap<H256, H256>>,
-	/// Per-frame snapshots of `state_override`, pushed on `enter` and restored
-	/// on `exit_revert`/`exit_discard` (Geth StateDB snapshot parity).
-	/// `None` entries skip the clone when the override map is empty — safe
-	/// because `state_override` only shrinks during execution.
-	state_override_journal: Vec<Option<BTreeMap<H160, BTreeMap<H256, H256>>>>,
 	recorded: Recorded,
 	weight_info: Option<WeightInfo>,
 	storage_meter: Option<StorageMeter>,
@@ -1150,6 +1149,11 @@ impl<'vicinity, 'config, T: Config> SubstrateStackState<'vicinity, 'config, T> {
 					.collect::<BTreeMap<H160, BTreeMap<H256, H256>>>()
 			})
 			.unwrap_or_default();
+		if !state_override.is_empty() {
+			// Drop scratch left by an earlier simulation sharing this state (tests, batched calls).
+			let _ = StateOverrideWrites::<T>::clear(u32::MAX, None);
+			let _ = StateOverrideResets::<T>::clear(u32::MAX, None);
+		}
 		Self {
 			vicinity,
 			substate: SubstrateStackSubstate {
@@ -1163,7 +1167,6 @@ impl<'vicinity, 'config, T: Config> SubstrateStackState<'vicinity, 'config, T> {
 			original_storage: BTreeMap::new(),
 			transient_storage: BTreeMap::new(),
 			state_override,
-			state_override_journal: Vec::new(),
 			recorded: Default::default(),
 			weight_info,
 			storage_meter,
@@ -1176,10 +1179,19 @@ impl<'vicinity, 'config, T: Config> SubstrateStackState<'vicinity, 'config, T> {
 	/// in-memory override map (missing slots return zero, matching Geth's
 	/// "fresh state object" semantics). Otherwise the on-chain trie is read.
 	fn read_effective_storage(&self, address: H160, index: H256) -> H256 {
-		if let Some(slots) = self.state_override.get(&address) {
-			return slots.get(&index).copied().unwrap_or_default();
+		if let Some(slots) = self.active_override(address) {
+			return StateOverrideWrites::<T>::get(address, index)
+				.or_else(|| slots.get(&index).copied())
+				.unwrap_or_default();
 		}
 		<AccountStorages<T>>::get(address, index)
+	}
+
+	/// The state override of `address`, unless the account was reset during this execution.
+	fn active_override(&self, address: H160) -> Option<&BTreeMap<H256, H256>> {
+		self.state_override
+			.get(&address)
+			.filter(|_| !StateOverrideResets::<T>::contains_key(address))
 	}
 
 	pub fn weight_info(&self) -> Option<WeightInfo> {
@@ -1336,42 +1348,18 @@ where
 	}
 
 	fn enter(&mut self, gas_limit: u64, is_static: bool) {
-		// Journal the override alongside the Substrate storage transaction that
-		// `SubstrateStackSubstate::enter` opens, so an inner frame's SSTORE or
-		// SELFDESTRUCT-driven `reset_storage` against an overridden account can
-		// be rolled back on revert/discard (Geth StateDB parity).
-		// `None` when empty: child frames can't mutate an empty map, so we skip
-		// the clone while still pairing the push/pop with the substate frame.
-		let snapshot = (!self.state_override.is_empty()).then(|| self.state_override.clone());
-		self.state_override_journal.push(snapshot);
 		self.substate.enter(gas_limit, is_static)
 	}
 
 	fn exit_commit(&mut self) -> Result<(), ExitError> {
-		// Keep the mutated `state_override`; just drop the snapshot.
-		let _ = self.state_override_journal.pop();
 		self.substate.exit_commit()
 	}
 
 	fn exit_revert(&mut self) -> Result<(), ExitError> {
-		if let Some(snapshot) = self
-			.state_override_journal
-			.pop()
-			.expect("exit_revert paired with enter; snapshot always pushed")
-		{
-			self.state_override = snapshot;
-		}
 		self.substate.exit_revert()
 	}
 
 	fn exit_discard(&mut self) -> Result<(), ExitError> {
-		if let Some(snapshot) = self
-			.state_override_journal
-			.pop()
-			.expect("exit_discard paired with enter; snapshot always pushed")
-		{
-			self.state_override = snapshot;
-		}
 		self.substate.exit_discard()
 	}
 
@@ -1406,15 +1394,11 @@ where
 		}
 
 		// Geth-parity: if this account has an active state override, writes
-		// update the override map (the account's "fresh state"), not the
-		// underlying trie. Subsequent SLOADs will observe the new value via
-		// `read_effective_storage`, while the on-chain storage stays untouched.
-		if let Some(slots) = self.state_override.get_mut(&address) {
-			if value == H256::default() {
-				slots.remove(&index);
-			} else {
-				slots.insert(index, value);
-			}
+		// update the account's "fresh state", not the underlying trie. Subsequent
+		// SLOADs observe the new value via `read_effective_storage`, while the
+		// on-chain storage stays untouched. A zero is kept as a written zero.
+		if self.active_override(address).is_some() {
+			StateOverrideWrites::<T>::insert(address, index, value);
 			return;
 		}
 
@@ -1442,7 +1426,9 @@ where
 		// Geth-parity: once an account is destructed/recreated, the prior state
 		// override (if any) no longer applies — subsequent SLOADs must fall back
 		// to the (now-empty) persisted storage, returning zero until written.
-		self.state_override.remove(&address);
+		if self.state_override.contains_key(&address) {
+			StateOverrideResets::<T>::insert(address, ());
+		}
 		#[allow(deprecated)]
 		let _ = <AccountStorages<T>>::remove_prefix(address, None);
 	}

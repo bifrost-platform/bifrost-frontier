@@ -709,6 +709,22 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type AccountStorages<T: Config> =
 		StorageDoubleMap<_, Blake2_128Concat, H160, Blake2_128Concat, H256, H256, ValueQuery>;
+
+	/// Slots written to state-overridden accounts during an `eth_call` simulation.
+	///
+	/// Scratch space of `SubstrateStackState`: kept in storage so that each call frame's storage
+	/// transaction rolls a reverted write back, like any other SSTORE. Only touched by executions
+	/// that carry a state override (RPC simulations), and cleared when one starts, so it is
+	/// always empty on chain.
+	#[pallet::storage]
+	pub(crate) type StateOverrideWrites<T: Config> =
+		StorageDoubleMap<_, Blake2_128Concat, H160, Blake2_128Concat, H256, H256, OptionQuery>;
+
+	/// State-overridden accounts reset (SELFDESTRUCT, re-creation) during the same simulation:
+	/// their override no longer applies. Same scratch rules as [`StateOverrideWrites`].
+	#[pallet::storage]
+	pub(crate) type StateOverrideResets<T: Config> =
+		StorageMap<_, Blake2_128Concat, H160, (), OptionQuery>;
 }
 
 /// Utility alias for easy access to the [`AccountProvider::AccountId`] type from a given config.

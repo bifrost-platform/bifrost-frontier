@@ -2343,10 +2343,9 @@ mod state_override_test {
 	// original override value — the reverted write must not leak across the
 	// frame boundary.
 	//
-	// Exercises the `state_override_journal` snapshot-on-enter / restore-on-revert
-	// path directly against `SubstrateStackState`, matching Geth StateDB
-	// snapshot semantics. Pre-journaling, this test would observe `inner_write`
-	// after the revert.
+	// Exercises the frame revert path directly against `SubstrateStackState`,
+	// matching Geth StateDB snapshot semantics: the write lives in
+	// `StateOverrideWrites`, which the frame's storage transaction rolls back.
 	#[test]
 	fn revert_restores_sstore_under_override() {
 		new_test_ext().execute_with(|| {
@@ -2540,6 +2539,141 @@ mod state_override_test {
 				inner_write,
 				"committed inner SSTORE must be visible to the outer frame",
 			);
+		});
+	}
+
+	// --------------------------------------------------------------------
+	// Override writes and resets live in transactional storage: frames roll
+	// them back like any other SSTORE, and nothing leaks between simulations.
+	// --------------------------------------------------------------------
+
+	#[test]
+	fn outer_revert_undoes_committed_inner_writes_under_override() {
+		use evm::{backend::Backend, executor::stack::StackState};
+		new_test_ext().execute_with(|| {
+			let addr = H160::repeat_byte(0xE4);
+			let vicinity = Vicinity {
+				gas_price: U256::zero(),
+				origin: H160::default(),
+			};
+			let config = <Test as Config>::config().clone();
+			let metadata = evm::executor::stack::StackSubstateMetadata::new(1_000_000, &config);
+			let mut state = SubstrateStackState::<'_, '_, Test>::new(
+				&vicinity,
+				metadata,
+				None,
+				None,
+				Some(vec![(addr, vec![(slot(1), value(0x22))])]),
+			);
+
+			state.enter(0, false);
+			state.set_storage(addr, slot(1), value(0x33));
+			state.enter(0, false);
+			state.set_storage(addr, slot(1), value(0x44));
+			state.set_storage(addr, slot(2), value(0x55));
+			state.exit_commit().expect("exit_commit succeeds");
+			assert_eq!(state.storage(addr, slot(1)), value(0x44));
+			assert_eq!(state.storage(addr, slot(2)), value(0x55));
+
+			state.exit_revert().expect("exit_revert succeeds");
+			assert_eq!(state.storage(addr, slot(1)), value(0x22));
+			assert_eq!(state.storage(addr, slot(2)), H256::zero());
+		});
+	}
+
+	#[test]
+	fn zero_write_under_override_reads_zero() {
+		use evm::{backend::Backend, executor::stack::StackState};
+		new_test_ext().execute_with(|| {
+			let addr = H160::repeat_byte(0xE5);
+			let vicinity = Vicinity {
+				gas_price: U256::zero(),
+				origin: H160::default(),
+			};
+			let config = <Test as Config>::config().clone();
+			let metadata = evm::executor::stack::StackSubstateMetadata::new(1_000_000, &config);
+			let mut state = SubstrateStackState::<'_, '_, Test>::new(
+				&vicinity,
+				metadata,
+				None,
+				None,
+				Some(vec![(addr, vec![(slot(1), value(0x22))])]),
+			);
+
+			state.enter(0, false);
+			state.set_storage(addr, slot(1), H256::zero());
+			state.exit_commit().expect("exit_commit succeeds");
+			assert_eq!(state.storage(addr, slot(1)), H256::zero());
+		});
+	}
+
+	#[test]
+	fn reverted_reset_restores_override_and_trie_writes() {
+		use evm::{backend::Backend, executor::stack::StackState};
+		new_test_ext().execute_with(|| {
+			let addr = H160::repeat_byte(0xE6);
+			let vicinity = Vicinity {
+				gas_price: U256::zero(),
+				origin: H160::default(),
+			};
+			let config = <Test as Config>::config().clone();
+			let metadata = evm::executor::stack::StackSubstateMetadata::new(1_000_000, &config);
+			let mut state = SubstrateStackState::<'_, '_, Test>::new(
+				&vicinity,
+				metadata,
+				None,
+				None,
+				Some(vec![(addr, vec![(slot(1), value(0x22))])]),
+			);
+
+			state.enter(0, false);
+			state.set_storage(addr, slot(1), value(0x33));
+			state.reset_storage(addr);
+			// After the reset the override is gone: writes and reads use the trie.
+			state.set_storage(addr, slot(1), value(0x44));
+			assert_eq!(state.storage(addr, slot(1)), value(0x44));
+			assert_eq!(AccountStorages::<Test>::get(addr, slot(1)), value(0x44));
+
+			state.exit_revert().expect("exit_revert succeeds");
+			assert_eq!(state.storage(addr, slot(1)), value(0x22));
+			assert_eq!(AccountStorages::<Test>::get(addr, slot(1)), H256::zero());
+		});
+	}
+
+	#[test]
+	fn override_writes_do_not_leak_into_the_next_simulation() {
+		use evm::{backend::Backend, executor::stack::StackState};
+		new_test_ext().execute_with(|| {
+			let addr = H160::repeat_byte(0xE7);
+			let vicinity = Vicinity {
+				gas_price: U256::zero(),
+				origin: H160::default(),
+			};
+			let config = <Test as Config>::config().clone();
+			let override_payload = || Some(vec![(addr, vec![(slot(1), value(0x22))])]);
+
+			let metadata = evm::executor::stack::StackSubstateMetadata::new(1_000_000, &config);
+			let mut first = SubstrateStackState::<'_, '_, Test>::new(
+				&vicinity,
+				metadata,
+				None,
+				None,
+				override_payload(),
+			);
+			// Top-level writes and resets are not wrapped in a frame, so they stay in storage.
+			first.set_storage(addr, slot(1), value(0x33));
+			first.reset_storage(addr);
+			drop(first);
+
+			let metadata = evm::executor::stack::StackSubstateMetadata::new(1_000_000, &config);
+			let second = SubstrateStackState::<'_, '_, Test>::new(
+				&vicinity,
+				metadata,
+				None,
+				None,
+				override_payload(),
+			);
+			assert_eq!(second.storage(addr, slot(1)), value(0x22));
 		});
 	}
 }
