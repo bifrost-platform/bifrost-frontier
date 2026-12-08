@@ -173,6 +173,7 @@ where
 		permit_pool: Arc<Semaphore>,
 		overrides: Arc<dyn StorageOverride<B>>,
 		raw_max_memory_usage: usize,
+		execute_gas_limit_multiplier: u64,
 	) -> (impl Future<Output = ()>, DebugRequester) {
 		let (tx, mut rx): (DebugRequester, _) =
 			sc_utils::mpsc::tracing_unbounded("debug-requester", 100_000);
@@ -237,6 +238,7 @@ where
 											call_params,
 											params,
 											raw_max_memory_usage,
+											execute_gas_limit_multiplier,
 										)
 									})
 									.await
@@ -863,6 +865,7 @@ where
 		call_params: TraceCallParams,
 		trace_params: Option<TraceParams>,
 		raw_max_memory_usage: usize,
+		execute_gas_limit_multiplier: u64,
 	) -> RpcResult<Response> {
 		let (tracer_input, trace_type, tracer_config) = Self::handle_params(trace_params)?;
 
@@ -976,20 +979,22 @@ where
 				}
 			};
 
+		let block_gas_limit = api
+			.current_block(parent_block_hash)
+			.map_err(|err| internal_err(format!("runtime error: {:?}", err)))?
+			.ok_or_else(|| internal_err("block unavailable, cannot query gas limit".to_string()))?
+			.header
+			.gas_limit;
+		// Same cap as `eth_call`: the runtime of an older block may not cap the gas at all.
+		let max_gas_limit = block_gas_limit.saturating_mul(execute_gas_limit_multiplier.into());
 		let gas_limit = match gas {
-			Some(amount) => amount,
-			None => {
-				if let Some(block) = api
-					.current_block(parent_block_hash)
-					.map_err(|err| internal_err(format!("runtime error: {:?}", err)))?
-				{
-					block.header.gas_limit
-				} else {
-					return Err(internal_err(
-						"block unavailable, cannot query gas limit".to_string(),
-					));
-				}
+			Some(amount) if amount > max_gas_limit => {
+				return Err(internal_err(format!(
+					"provided gas limit is too high (can be up to {execute_gas_limit_multiplier}x the block gas limit)"
+				)));
 			}
+			Some(amount) => amount,
+			None => block_gas_limit,
 		};
 		let data = data.map(|d| d.0).unwrap_or_default();
 
