@@ -104,5 +104,22 @@ pub struct Log {
 	/// Event topics
 	pub topics: Vec<H256>,
 	/// Event data
+	#[serde(serialize_with = "bytes_0x_serialize")]
 	pub data: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn log_data_serializes_as_0x_hex() {
+		let log = Log {
+			address: H160::repeat_byte(1),
+			topics: vec![H256::repeat_byte(2)],
+			data: vec![0, 7],
+		};
+		let json = serde_json::to_value(&log).unwrap();
+		assert_eq!(json["data"], "0x0007");
+	}
 }
