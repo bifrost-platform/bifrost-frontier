@@ -16,13 +16,25 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+	marker::PhantomData,
+	sync::{atomic::Ordering, Arc},
+	time::Duration,
+};
 
 use ethereum::TransactionV3 as EthereumTransaction;
-use futures::{future, stream::BoxStream, FutureExt as _, StreamExt as _};
-use jsonrpsee::{core::traits::IdProvider, server::PendingSubscriptionSink};
+use futures::{
+	future::{self, Either},
+	stream::BoxStream,
+	FutureExt as _, StreamExt as _,
+};
+use jsonrpsee::{
+	core::{server::SendTimeoutError, traits::IdProvider},
+	server::PendingSubscriptionSink,
+	SubscriptionMessage,
+};
 use log::debug;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
 // Substrate
 use sc_client_api::{
 	backend::{Backend, StorageProvider},
@@ -51,7 +63,7 @@ use fc_rpc_core::{
 use fc_storage::StorageOverride;
 use fp_rpc::EthereumRuntimeRPCApi;
 
-use crate::{eth::filter::log_matches_filter, LogsJournal};
+use crate::{eth::filter::log_matches_filter, LogsJournal, LogsJournalEntry};
 
 #[derive(Clone, Debug)]
 pub struct EthereumSubIdProvider;
@@ -268,49 +280,9 @@ where
 						.await
 				}
 				Kind::Logs => {
-					let logs_params = filtered_params.clone();
-					let journal_rx = pubsub.logs_journal.subscribe();
-					let stream = futures::stream::unfold(journal_rx, move |mut rx| {
-						let logs_params = logs_params.clone();
-						async move {
-							loop {
-								let entry = match rx.recv().await {
-									Ok(e) => e,
-									Err(RecvError::Lagged(n)) => {
-										debug!(
-											target: "eth-pubsub",
-											"Closing logs subscription; lagged behind logs journal by {n} entries"
-										);
-										return None;
-									}
-									Err(RecvError::Closed) => return None,
-								};
-
-								if !entry.complete {
-									debug!(
-										target: "eth-pubsub",
-										"Closing logs subscription after incomplete journal entry",
-									);
-									return None;
-								}
-
-								let results: Vec<PubSubResult> = entry
-									.logs
-									.iter()
-									.filter(|log| log_matches_filter(&logs_params, log, false))
-									.map(|log| PubSubResult::Log(Box::new(log.clone())))
-									.collect();
-
-								if !results.is_empty() {
-									return Some((results, rx));
-								}
-							}
-						}
-					})
-					.flat_map(futures::stream::iter);
-					PendingSubscription::from(pending)
-						.pipe_from_stream(Box::pin(stream), BoundedVecDeque::new(16))
-						.await
+					let stream =
+						journal_logs_stream(pubsub.logs_journal.subscribe(), filtered_params);
+					pipe_logs(pending, stream, LOGS_SEND_TIMEOUT).await
 				}
 				Kind::NewPendingTransactions => {
 					let pool = pubsub.pool.clone();
@@ -365,5 +337,259 @@ where
 
 		self.executor
 			.spawn("frontier-rpc-subscription", Some("rpc"), fut);
+	}
+}
+
+/// How long one log may wait for room in the connection's send queue before its subscription is
+/// closed, so a client that stops reading cannot hold a journal entry.
+const LOGS_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Sends every log of `stream`, waiting for room in the connection's send queue.
+///
+/// `pipe_from_stream` reads ahead into a 16-item buffer and closes the subscription when it fills,
+/// so one block with more matching logs than that buffer and the connection's queue (64 by default)
+/// closed it even for a fast client. The client is not told when a subscription closes.
+async fn pipe_logs(
+	pending: PendingSubscriptionSink,
+	stream: impl futures::Stream<Item = PubSubResult>,
+	send_timeout: Duration,
+) {
+	let Ok(sink) = pending.accept().await else {
+		return;
+	};
+	let mut stream = std::pin::pin!(stream);
+	let mut closed = std::pin::pin!(sink.closed());
+	loop {
+		let log = match future::select(closed.as_mut(), stream.next()).await {
+			Either::Right((Some(log), _)) => log,
+			_ => return,
+		};
+		let msg = SubscriptionMessage::from_json(&log).expect("a log serializes; qed");
+		match sink.send_timeout(msg, send_timeout).await {
+			Ok(()) => {}
+			Err(SendTimeoutError::Timeout(_)) => {
+				debug!(
+					target: "eth-pubsub",
+					"Closing logs subscription; client read nothing for {send_timeout:?}",
+				);
+				return;
+			}
+			Err(SendTimeoutError::Closed(_)) => return,
+		}
+	}
+}
+
+/// Streams the journal's logs that match `params`, one at a time.
+///
+/// Each subscriber keeps only its position in the shared entry; collecting every matching log per
+/// subscriber made memory grow with subscribers × logs per block.
+fn journal_logs_stream(
+	rx: broadcast::Receiver<Arc<LogsJournalEntry>>,
+	params: FilteredParams,
+) -> impl futures::Stream<Item = PubSubResult> + Send {
+	futures::stream::unfold(
+		(rx, params, None::<(Arc<LogsJournalEntry>, usize)>),
+		|(mut rx, params, mut pending)| async move {
+			loop {
+				if let Some((entry, from)) = pending.take() {
+					if entry.evicted.load(Ordering::Relaxed) {
+						debug!(
+							target: "eth-pubsub",
+							"Closing logs subscription; its entry left the logs journal before it was sent",
+						);
+						return None;
+					}
+					if let Some(i) = (from..entry.logs.len())
+						.find(|&i| log_matches_filter(&params, &entry.logs[i], false))
+					{
+						let log = PubSubResult::Log(Box::new(entry.logs[i].clone()));
+						return Some((log, (rx, params, Some((entry, i + 1)))));
+					}
+				}
+
+				let entry = match rx.recv().await {
+					Ok(e) => e,
+					Err(RecvError::Lagged(n)) => {
+						debug!(
+							target: "eth-pubsub",
+							"Closing logs subscription; lagged behind logs journal by {n} entries"
+						);
+						return None;
+					}
+					Err(RecvError::Closed) => return None,
+				};
+
+				if !entry.complete {
+					debug!(
+						target: "eth-pubsub",
+						"Closing logs subscription after incomplete journal entry",
+					);
+					return None;
+				}
+
+				pending = Some((entry, 0));
+			}
+		},
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ethereum_types::{H160, H256};
+	use fc_rpc_core::types::{Bytes, Filter, Log, VariadicValue};
+
+	fn log(address: u8) -> Log {
+		Log {
+			address: H160::repeat_byte(address),
+			topics: vec![H256::repeat_byte(address)],
+			data: Bytes(vec![address]),
+			block_hash: None,
+			block_number: None,
+			transaction_hash: None,
+			transaction_index: None,
+			log_index: None,
+			transaction_log_index: None,
+			removed: false,
+		}
+	}
+
+	fn entry(seq: u64, complete: bool, addresses: &[u8]) -> Arc<LogsJournalEntry> {
+		Arc::new(LogsJournalEntry {
+			seq,
+			complete,
+			logs: addresses.iter().map(|&a| log(a)).collect(),
+			evicted: Default::default(),
+		})
+	}
+
+	fn addresses(results: Vec<PubSubResult>) -> Vec<u8> {
+		results
+			.into_iter()
+			.map(|r| match r {
+				PubSubResult::Log(log) => log.address.0[0],
+				_ => panic!("not a log"),
+			})
+			.collect()
+	}
+
+	#[test]
+	fn journal_logs_stream_yields_matching_logs_in_order_and_stops_at_incomplete_entry() {
+		let (tx, rx) = broadcast::channel(8);
+		let params = FilteredParams::new(Filter {
+			address: Some(VariadicValue::Single(H160::repeat_byte(1))),
+			..Default::default()
+		});
+		let stream = journal_logs_stream(rx, params);
+		tx.send(entry(0, true, &[1, 2, 1, 1])).unwrap();
+		tx.send(entry(1, true, &[2, 2])).unwrap(); // nothing matches
+		tx.send(entry(2, true, &[2, 1])).unwrap();
+		tx.send(entry(3, false, &[1])).unwrap(); // closes the subscription
+		tx.send(entry(4, true, &[1])).unwrap();
+
+		let results = futures::executor::block_on(stream.collect::<Vec<_>>());
+		assert_eq!(addresses(results), vec![1, 1, 1, 1]);
+	}
+
+	#[test]
+	fn journal_logs_stream_closes_when_lagged() {
+		let (tx, rx) = broadcast::channel(2);
+		let stream = journal_logs_stream(rx, FilteredParams::default());
+		for seq in 0..3 {
+			tx.send(entry(seq, true, &[1])).unwrap();
+		}
+		drop(tx);
+
+		let results = futures::executor::block_on(stream.collect::<Vec<_>>());
+		assert!(results.is_empty());
+	}
+
+	#[test]
+	fn journal_logs_stream_closes_once_its_entry_is_evicted() {
+		let (tx, rx) = broadcast::channel(8);
+		let mut stream = Box::pin(journal_logs_stream(rx, FilteredParams::default()));
+		let first = entry(0, true, &[1, 1]);
+		tx.send(first.clone()).unwrap();
+		tx.send(entry(1, true, &[1])).unwrap();
+
+		assert!(futures::executor::block_on(stream.next()).is_some());
+		first.evicted.store(true, Ordering::Relaxed);
+		assert!(futures::executor::block_on(stream.next()).is_none());
+	}
+
+	/// Subscribes to `pipe_logs` over `stream` with a connection queue of `queue` messages. The
+	/// returned `Notify` fires once `pipe_logs` returns.
+	async fn subscribe<S>(
+		stream: S,
+		queue: usize,
+		send_timeout: Duration,
+	) -> (
+		jsonrpsee::core::server::Subscription,
+		Arc<tokio::sync::Notify>,
+	)
+	where
+		S: futures::Stream<Item = PubSubResult> + Send + 'static,
+	{
+		let done = Arc::new(tokio::sync::Notify::new());
+		let stream = Arc::new(std::sync::Mutex::new(Some(stream)));
+		let mut module = jsonrpsee::RpcModule::new(());
+		let notify = done.clone();
+		module
+			.register_subscription("sub", "notif", "unsub", move |_, pending, _, _| {
+				let stream = stream.lock().unwrap().take().expect("subscribed once");
+				let notify = notify.clone();
+				async move {
+					pipe_logs(pending, stream, send_timeout).await;
+					notify.notify_one();
+				}
+			})
+			.unwrap();
+		let sub = module
+			.subscribe("sub", jsonrpsee::rpc_params![], queue)
+			.await
+			.unwrap();
+		(sub, done)
+	}
+
+	fn logs(count: u8) -> impl futures::Stream<Item = PubSubResult> {
+		futures::stream::iter((0..count).map(|a| PubSubResult::Log(Box::new(log(a)))))
+	}
+
+	#[tokio::test]
+	async fn pipe_logs_sends_a_burst_larger_than_the_queue_in_order() {
+		let (mut sub, _) = subscribe(logs(200), 4, Duration::from_secs(60)).await;
+		for a in 0..200u8 {
+			let (log, _) = sub
+				.next::<jsonrpsee::core::JsonValue>()
+				.await
+				.unwrap()
+				.unwrap();
+			let expected = jsonrpsee::core::to_json_value(H160::repeat_byte(a)).unwrap();
+			assert_eq!(log["address"], expected);
+		}
+	}
+
+	#[tokio::test]
+	async fn pipe_logs_closes_when_the_client_stops_reading() {
+		let (mut sub, done) = subscribe(logs(200), 4, Duration::from_millis(50)).await;
+		tokio::time::timeout(Duration::from_secs(5), done.notified())
+			.await
+			.expect("pipe_logs returns after the send timeout");
+		let mut received = 0;
+		while let Some(log) = sub.next::<jsonrpsee::core::JsonValue>().await {
+			log.unwrap();
+			received += 1;
+		}
+		assert_eq!(received, 4);
+	}
+
+	#[tokio::test]
+	async fn pipe_logs_returns_when_the_client_unsubscribes_while_idle() {
+		let stream = futures::stream::pending::<PubSubResult>();
+		let (sub, done) = subscribe(stream, 4, Duration::from_secs(60)).await;
+		drop(sub);
+		tokio::time::timeout(Duration::from_secs(5), done.notified())
+			.await
+			.expect("pipe_logs returns once the subscription closes");
 	}
 }

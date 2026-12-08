@@ -6,7 +6,10 @@
 use std::{
 	collections::VecDeque,
 	mem::size_of,
-	sync::{Arc, Mutex},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, Mutex,
+	},
 	time::Duration,
 };
 
@@ -129,11 +132,14 @@ fn broadcast_capacity(max_entries: usize) -> usize {
 	max_entries.clamp(1, MAX_BROADCAST_CAPACITY)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LogsJournalEntry {
 	pub seq: u64,
 	pub complete: bool,
 	pub logs: Vec<Log>,
+	/// Set when the journal drops the entry. A logs subscription still sending it then closes, so a
+	/// client that reads just fast enough to avoid the send timeout cannot keep it in memory.
+	pub(crate) evicted: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +201,7 @@ impl LogsJournalState {
 			seq: self.next_seq,
 			complete,
 			logs,
+			evicted: AtomicBool::new(false),
 		});
 		self.next_seq = self.next_seq.saturating_add(1);
 		self.total_logs = self.total_logs.saturating_add(retained_logs);
@@ -211,6 +218,7 @@ impl LogsJournalState {
 			let Some(evicted) = self.entries.pop_front() else {
 				break;
 			};
+			evicted.entry.evicted.store(true, Ordering::Relaxed);
 			self.total_logs = self.total_logs.saturating_sub(evicted.retained_logs);
 			self.total_bytes = self.total_bytes.saturating_sub(evicted.retained_bytes);
 		}
@@ -679,9 +687,11 @@ mod tests {
 
 		{
 			let mut state = journal.state.lock().unwrap();
+			let first = state.push(true, Vec::new());
+			let second = state.push(true, Vec::new());
 			state.push(true, Vec::new());
-			state.push(true, Vec::new());
-			state.push(true, Vec::new());
+			assert!(first.evicted.load(Ordering::Relaxed));
+			assert!(!second.evicted.load(Ordering::Relaxed));
 		}
 
 		let err = journal.snapshot_since(0).unwrap_err();
@@ -889,6 +899,7 @@ mod tests {
 			seq: 0,
 			complete: true,
 			logs: Vec::new(),
+			evicted: AtomicBool::new(false),
 		});
 		futures::executor::block_on(async move {
 			for _ in 0..cap {

@@ -67,6 +67,7 @@ pallet-evm = { workspace = true, features = ["default"] }
 
 [dev-dependencies]
 tempfile = "3.21.0"
+tokio = { workspace = true, features = ["macros", "rt"] }
 # Substrate
 sc-block-builder = { workspace = true }
 sc-client-db = { workspace = true }
