@@ -58,6 +58,9 @@ where
 		// The max supported range size is 1024 by spec.
 		let range_limit: u64 = 1024;
 		let block_count: u64 = u64::min(block_count, range_limit);
+		if let Some(percentiles) = &reward_percentiles {
+			validate_reward_percentiles(percentiles)?;
+		}
 
 		if let Some(id) = frontier_backend_client::native_block_id::<B, C>(
 			self.client.as_ref(),
@@ -196,5 +199,51 @@ where
 			return Err(internal_err("Failed to read fee oracle cache."));
 		}
 		Ok(*rewards.iter().min().unwrap_or(&U256::zero()))
+	}
+}
+
+/// Same rules as geth: at most 100 percentiles, each in 0..=100, strictly ascending. The response
+/// holds a reward per percentile per block, so their number must be bounded.
+fn validate_reward_percentiles(percentiles: &[f64]) -> RpcResult<()> {
+	const MAX_REWARD_PERCENTILES: usize = 100;
+	if percentiles.len() > MAX_REWARD_PERCENTILES {
+		return Err(internal_err(format!(
+			"invalid reward percentile: over the query limit {MAX_REWARD_PERCENTILES}"
+		)));
+	}
+	if let Some(p) = percentiles.iter().find(|p| !(0.0..=100.0).contains(*p)) {
+		return Err(internal_err(format!("invalid reward percentile: {p}")));
+	}
+	if percentiles.windows(2).any(|pair| pair[1] <= pair[0]) {
+		return Err(internal_err(
+			"invalid reward percentile: values must be strictly ascending",
+		));
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::validate_reward_percentiles;
+
+	#[test]
+	fn reward_percentiles_follow_geth_rules() {
+		let up_to = |n: usize| (0..n).map(|i| i as f64).collect::<Vec<_>>();
+		assert!(validate_reward_percentiles(&[]).is_ok());
+		assert!(validate_reward_percentiles(&[0.0, 25.5, 100.0]).is_ok());
+		assert!(validate_reward_percentiles(&up_to(100)).is_ok());
+
+		let message = |percentiles: &[f64]| {
+			validate_reward_percentiles(percentiles)
+				.unwrap_err()
+				.message()
+				.to_string()
+		};
+		assert!(message(&up_to(101)).contains("over the query limit 100"));
+		assert!(message(&[50.0, 100.5]).contains("100.5"));
+		assert!(message(&[-1.0]).contains("-1"));
+		assert!(message(&[f64::NAN]).contains("NaN"));
+		assert!(message(&[50.0, 25.0]).contains("strictly ascending"));
+		assert!(message(&[50.0, 50.0]).contains("strictly ascending"));
 	}
 }
