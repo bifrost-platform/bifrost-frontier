@@ -667,6 +667,9 @@ impl ListenerT for Listener {
 					self.finish_transaction();
 					self.skip_next_context = false;
 					self.entries.push(BTreeMap::new());
+					// Each transaction's root call is entry 0 of its own map, which is how it gets
+					// the transaction cost added to its gas used.
+					self.entries_next_index = 0;
 				} else {
 					self.call_list_first_transaction = false;
 				}
@@ -1201,5 +1204,27 @@ mod tests {
 		assert_eq!(listener.entries.len(), 1);
 		assert_eq!(listener.entries[0].len(), 1);
 		assert_eq!(listener.entries[0].get(&0).unwrap().logs.len(), 0);
+	}
+
+	// Block tracing: `Event::CallListNew` comes before each transaction.
+	#[test]
+	fn block_adds_transaction_cost_to_every_transaction() {
+		let mut listener = Listener::default();
+		for _ in 0..2 {
+			listener.event(Event::CallListNew());
+			do_transact_call_event(&mut listener);
+			listener.gasometer_event(GasometerEvent::RecordTransaction {
+				cost: 21_000,
+				snapshot: test_snapshot(),
+			});
+			do_exit_event(&mut listener);
+		}
+		listener.finish_transaction();
+
+		assert_eq!(listener.entries.len(), 2);
+		for entry in &listener.entries {
+			assert_eq!(entry.len(), 1);
+			assert_eq!(entry[&0].gas_used, U256::from(21_000));
+		}
 	}
 }
