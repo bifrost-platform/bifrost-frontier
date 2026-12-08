@@ -77,3 +77,22 @@ pub const TEST_CONTRACT_CODE: &str = "608060405234801561001057600080fd5b50610129
 //}
 pub const FOO_BAR_CONTRACT_CREATOR_BYTECODE: &str =
 	include_str!("./res/foo_bar_contract_creator.txt");
+
+#[test]
+#[should_panic(expected = "pre-runtime Frontier log is not supported")]
+fn block_with_pre_log_is_rejected() {
+	use frame_support::traits::{OnFinalize, OnInitialize};
+	use scale_codec::Encode;
+
+	let (_, mut ext) = new_test_ext(1);
+	ext.execute_with(|| {
+		// Any Ethereum block will do: take the one the pallet stores for block 1.
+		Ethereum::on_finalize(1);
+		let block = crate::CurrentBlock::<Test>::get().expect("block 1 is stored");
+		System::deposit_log(sp_runtime::DigestItem::PreRuntime(
+			fp_consensus::FRONTIER_ENGINE_ID,
+			fp_consensus::PreLog::Block(block).encode(),
+		));
+		Ethereum::on_initialize(2);
+	});
+}

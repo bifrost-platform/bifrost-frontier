@@ -65,7 +65,7 @@ use sp_runtime::{
 };
 use sp_version::RuntimeVersion;
 // Frontier
-use fp_consensus::{PostLog, PreLog, FRONTIER_ENGINE_ID};
+use fp_consensus::{PostLog, FRONTIER_ENGINE_ID};
 pub use fp_ethereum::TransactionData;
 use fp_ethereum::ValidatedTransaction as ValidatedTransactionT;
 use fp_evm::{
@@ -268,30 +268,11 @@ pub mod pallet {
 		}
 
 		fn on_initialize(_: BlockNumberFor<T>) -> Weight {
-			let mut weight = T::SystemWeightInfo::kill_storage(1);
+			let weight = T::SystemWeightInfo::kill_storage(1);
 
-			// If the digest contains an existing ethereum block (encoded as PreLog),
-			// execute the imported block first and disable transact dispatch function.
+			// Bifrost never authors PreLog blocks, so a block that carries one is invalid.
 			match fp_consensus::find_pre_log(&frame_system::Pallet::<T>::digest()) {
-				Ok(log) => {
-					let PreLog::Block(block) = log;
-
-					for transaction in block.transactions {
-						let source = Self::recover_signer(&transaction).expect(
-							"pre-block transaction signature invalid; the block cannot be built",
-						);
-
-						Self::validate_transaction_in_block(source, &transaction).expect(
-							"pre-block transaction verification failed; the block cannot be built",
-						);
-						let (r, _) = Self::apply_validated_transaction(source, transaction, None)
-							.expect(
-								"pre-block apply transaction failed; the block cannot be built",
-							);
-
-						weight = weight.saturating_add(r.actual_weight.unwrap_or_default());
-					}
-				}
+				Ok(_) => panic!("pre-runtime Frontier log is not supported; block is invalid"),
 				Err(fp_consensus::FindLogError::NotFound) => {}
 				Err(fp_consensus::FindLogError::MultipleLogs) => {
 					panic!("multiple pre-runtime Frontier logs; block is invalid")
