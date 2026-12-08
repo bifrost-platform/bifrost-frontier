@@ -1420,7 +1420,10 @@ fn validate_state_overrides(
 /// (the `"state": {}` case). `stateDiff` is handled separately via the overlay and
 /// must not be combined with `state` (rejected upstream).
 ///
-/// Cost is bounded by the request payload size, not on-chain storage (Geth parity).
+/// Cost is bounded by the request payload size, not on-chain storage (Geth parity). This
+/// relies on the runtime keeping the override map read-only and recording writes in
+/// `StateOverrideWrites`/`StateOverrideResets`: copying the map per call frame would make
+/// it O(slots × frames).
 fn build_state_override_payload(
 	state_overrides: &Option<BTreeMap<H160, CallStateOverride>>,
 ) -> StateOverride {
