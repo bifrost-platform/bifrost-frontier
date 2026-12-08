@@ -43,7 +43,7 @@ use fp_rpc::{EthereumRuntimeRPCApi, TransactionStatus};
 
 use crate::{
 	cache::EthBlockDataCacheTask, frontier_backend_client, internal_err, LogsJournal,
-	LogsJournalError,
+	LogsJournalEntry, LogsJournalError,
 };
 
 pub struct EthFilter<B: BlockT, C, BE, P: ?Sized> {
@@ -377,20 +377,7 @@ where
 					}
 				};
 
-				let mut logs = Vec::new();
-				for entry in entries {
-					for log in entry.logs.iter() {
-						if log_matches_filter(&params, log, true) {
-							logs.push(log.clone());
-						}
-					}
-				}
-
-				if logs.len() as u32 > max_past_logs {
-					return Err(internal_err(format!(
-						"query returned more than {max_past_logs} results",
-					)));
-				}
+				let logs = journal_logs_matching(&entries, &params, max_past_logs)?;
 
 				if let Ok(locked) = &mut self.filter_pool.lock() {
 					if let Some(pool_item) = locked.get_mut(&key) {
@@ -788,6 +775,28 @@ where
 	Ok(logs)
 }
 
+/// Copies the logs of `entries` that match `params`, failing once more than `max_past_logs` match.
+///
+/// Checked before each copy, so a rejected query never copies more than the limit.
+fn journal_logs_matching(
+	entries: &[Arc<LogsJournalEntry>],
+	params: &FilteredParams,
+	max_past_logs: u32,
+) -> RpcResult<Vec<Log>> {
+	let mut logs = Vec::new();
+	for log in entries.iter().flat_map(|entry| entry.logs.iter()) {
+		if log_matches_filter(params, log, true) {
+			if logs.len() >= max_past_logs as usize {
+				return Err(internal_err(format!(
+					"query returned more than {max_past_logs} results",
+				)));
+			}
+			logs.push(log.clone());
+		}
+	}
+	Ok(logs)
+}
+
 pub(crate) fn log_matches_filter(
 	params: &FilteredParams,
 	log: &Log,
@@ -891,5 +900,50 @@ fn logs_journal_error(err: LogsJournalError) -> jsonrpsee::types::ErrorObjectOwn
 		LogsJournalError::IncompleteEntry { seq } => internal_err(format!(
 			"log filter encountered an incomplete reorg journal entry at sequence {seq}; recreate the filter"
 		)),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ethereum_types::H160;
+
+	fn entry(addresses: &[u8]) -> Arc<LogsJournalEntry> {
+		Arc::new(LogsJournalEntry {
+			seq: 0,
+			complete: true,
+			logs: addresses
+				.iter()
+				.map(|&a| Log {
+					address: H160::repeat_byte(a),
+					topics: Vec::new(),
+					data: Bytes(Vec::new()),
+					block_hash: None,
+					block_number: Some(U256::one()),
+					transaction_hash: None,
+					transaction_index: None,
+					log_index: None,
+					transaction_log_index: None,
+					removed: false,
+				})
+				.collect(),
+			evicted: Default::default(),
+		})
+	}
+
+	#[test]
+	fn journal_logs_matching_allows_exactly_max_past_logs() {
+		let params = FilteredParams::new(Filter {
+			address: Some(VariadicValue::Single(H160::repeat_byte(1))),
+			..Default::default()
+		});
+		let entries = [entry(&[1, 2, 1]), entry(&[2, 1])];
+
+		let logs = journal_logs_matching(&entries, &params, 3).unwrap();
+		assert_eq!(logs.len(), 3);
+		assert!(logs.iter().all(|log| log.address == H160::repeat_byte(1)));
+
+		let err = journal_logs_matching(&entries, &params, 2).unwrap_err();
+		assert!(err.message().contains("more than 2 results"));
 	}
 }
