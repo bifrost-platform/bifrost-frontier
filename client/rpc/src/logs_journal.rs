@@ -227,12 +227,14 @@ impl LogsJournalState {
 }
 
 type SpawnLogsJournalWorker =
-	Box<dyn FnOnce(Arc<Mutex<LogsJournalState>>, broadcast::Sender<Arc<LogsJournalEntry>>) + Send>;
+	Box<dyn FnOnce(Arc<Mutex<LogsJournalState>>, broadcast::Sender<u64>) + Send>;
 
 #[derive(Clone)]
 pub struct LogsJournal {
 	state: Arc<Mutex<LogsJournalState>>,
-	tx: broadcast::Sender<Arc<LogsJournalEntry>>,
+	/// Announces the seq of each new entry. Subscribers look the entry up in the journal, so an
+	/// entry the journal dropped is freed even while a subscriber has yet to read its seq.
+	tx: broadcast::Sender<u64>,
 	worker_init: Arc<Mutex<Option<SpawnLogsJournalWorker>>>,
 }
 
@@ -266,7 +268,7 @@ impl LogsJournal {
 		#[rustfmt::skip]
 		let worker_init = Arc::new(Mutex::new(Some(Box::new(
 			move |worker_state: Arc<Mutex<LogsJournalState>>,
-				worker_tx: broadcast::Sender<Arc<LogsJournalEntry>>| {
+				worker_tx: broadcast::Sender<u64>| {
 				let initial_notifications =
 					register_notification_stream(&pubsub_notification_sinks);
 				let worker_fut = async move {
@@ -282,12 +284,12 @@ impl LogsJournal {
 								notification,
 								&config,
 							);
-							let entry = {
+							let seq = {
 								let mut state =
 									worker_state.lock().expect("logs journal mutex poisoned");
-								state.push(complete, logs)
+								state.push(complete, logs).seq
 							};
-							let _ = worker_tx.send(entry);
+							let _ = worker_tx.send(seq);
 						}
 
 						// Stream ended: fail closed for consumers only if we had a complete tail
@@ -299,13 +301,13 @@ impl LogsJournal {
 								worker_state.lock().expect("logs journal mutex poisoned");
 							match state.entries.back() {
 								Some(last) if last.entry.complete => {
-									Some(state.push(false, Vec::new()))
+									Some(state.push(false, Vec::new()).seq)
 								}
 								_ => None,
 							}
 						};
-						if let Some(entry) = maybe_gap {
-							let _ = worker_tx.send(entry);
+						if let Some(seq) = maybe_gap {
+							let _ = worker_tx.send(seq);
 						}
 
 						tokio::time::sleep(LOGS_JOURNAL_RECONNECT_BACKOFF).await;
@@ -364,9 +366,21 @@ impl LogsJournal {
 			.cursor()
 	}
 
-	pub fn subscribe(&self) -> broadcast::Receiver<Arc<LogsJournalEntry>> {
+	/// Receives the seq of each new entry; read the entry with [`Self::entry`].
+	pub fn subscribe(&self) -> broadcast::Receiver<u64> {
 		self.ensure_started();
 		self.tx.subscribe()
+	}
+
+	/// The entry `seq`, unless the journal has dropped it or not made it yet.
+	pub fn entry(&self, seq: u64) -> Option<Arc<LogsJournalEntry>> {
+		let state = self.state.lock().expect("logs journal mutex poisoned");
+		let index = usize::try_from(seq.checked_sub(state.earliest_available())?).ok()?;
+		state
+			.entries
+			.get(index)
+			.map(|stored| stored.entry.clone())
+			.filter(|entry| entry.seq == seq)
 	}
 
 	pub fn snapshot_since(
@@ -558,6 +572,26 @@ fn retained_entry_bytes(logs: &Vec<Log>) -> usize {
 		.map(retained_log_dynamic_bytes)
 		.fold(0usize, usize::saturating_add);
 	retained_entry_bytes_with_capacity(logs.capacity(), dynamic_bytes)
+}
+
+#[cfg(test)]
+impl LogsJournal {
+	/// A journal without a worker, filled with [`Self::push`].
+	pub(crate) fn without_worker(config: LogsJournalConfig) -> Self {
+		let config = config.normalized();
+		Self {
+			state: Arc::new(Mutex::new(LogsJournalState::with_config(&config))),
+			tx: broadcast::channel(broadcast_capacity(config.max_entries)).0,
+			worker_init: Arc::new(Mutex::new(None)),
+		}
+	}
+
+	/// Adds an entry and announces it, as the worker does for a block.
+	pub(crate) fn push(&self, complete: bool, logs: Vec<Log>) -> Arc<LogsJournalEntry> {
+		let entry = self.state.lock().unwrap().push(complete, logs);
+		let _ = self.tx.send(entry.seq);
+		entry
+	}
 }
 
 #[cfg(test)]
@@ -889,25 +923,36 @@ mod tests {
 		assert_eq!(state.entries.len(), 2);
 	}
 
+	#[test]
+	fn a_lagging_subscriber_does_not_keep_a_dropped_entry() {
+		let journal = LogsJournal::without_worker(LogsJournalConfig {
+			max_entries: 1,
+			..LogsJournalConfig::default()
+		});
+		let _never_reads = journal.subscribe();
+
+		let first = Arc::downgrade(&journal.push(true, Vec::new()));
+		journal.push(true, Vec::new());
+
+		assert!(first.upgrade().is_none());
+		assert!(journal.entry(0).is_none());
+		assert_eq!(journal.entry(1).map(|entry| entry.seq), Some(1));
+		assert!(journal.entry(2).is_none());
+	}
+
 	/// Documents the dependency on Tokio `broadcast` lag semantics used by `eth_subscribe("logs")`
 	/// (same channel capacity as `LogsJournal::with_config`); this is not a unit test of journal logic.
 	#[test]
 	fn journal_broadcast_matches_channel_capacity_for_ws_lag() {
 		let cap = 4usize;
 		let (tx, mut rx) = broadcast::channel(broadcast_capacity(cap));
-		let dummy = Arc::new(LogsJournalEntry {
-			seq: 0,
-			complete: true,
-			logs: Vec::new(),
-			evicted: AtomicBool::new(false),
-		});
 		futures::executor::block_on(async move {
-			for _ in 0..cap {
-				let _ = tx.send(dummy.clone());
+			for seq in 0..cap as u64 {
+				let _ = tx.send(seq);
 				assert!(rx.recv().await.is_ok());
 			}
-			for _ in 0..cap.saturating_add(2) {
-				let _ = tx.send(dummy.clone());
+			for seq in 0..cap.saturating_add(2) as u64 {
+				let _ = tx.send(seq);
 			}
 			let next = rx.recv().await;
 			assert!(

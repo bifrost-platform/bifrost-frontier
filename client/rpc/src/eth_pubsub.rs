@@ -34,7 +34,7 @@ use jsonrpsee::{
 	SubscriptionMessage,
 };
 use log::debug;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::error::RecvError;
 // Substrate
 use sc_client_api::{
 	backend::{Backend, StorageProvider},
@@ -280,8 +280,7 @@ where
 						.await
 				}
 				Kind::Logs => {
-					let stream =
-						journal_logs_stream(pubsub.logs_journal.subscribe(), filtered_params);
+					let stream = journal_logs_stream(pubsub.logs_journal.clone(), filtered_params);
 					pipe_logs(pending, stream, LOGS_SEND_TIMEOUT).await
 				}
 				Kind::NewPendingTransactions => {
@@ -384,12 +383,13 @@ async fn pipe_logs(
 /// Each subscriber keeps only its position in the shared entry; collecting every matching log per
 /// subscriber made memory grow with subscribers × logs per block.
 fn journal_logs_stream(
-	rx: broadcast::Receiver<Arc<LogsJournalEntry>>,
+	journal: Arc<LogsJournal>,
 	params: FilteredParams,
 ) -> impl futures::Stream<Item = PubSubResult> + Send {
+	let rx = journal.subscribe();
 	futures::stream::unfold(
-		(rx, params, None::<(Arc<LogsJournalEntry>, usize)>),
-		|(mut rx, params, mut pending)| async move {
+		(journal, rx, params, None::<(Arc<LogsJournalEntry>, usize)>),
+		|(journal, mut rx, params, mut pending)| async move {
 			loop {
 				if let Some((entry, from)) = pending.take() {
 					if entry.evicted.load(Ordering::Relaxed) {
@@ -403,12 +403,12 @@ fn journal_logs_stream(
 						.find(|&i| log_matches_filter(&params, &entry.logs[i], false))
 					{
 						let log = PubSubResult::Log(Box::new(entry.logs[i].clone()));
-						return Some((log, (rx, params, Some((entry, i + 1)))));
+						return Some((log, (journal, rx, params, Some((entry, i + 1)))));
 					}
 				}
 
-				let entry = match rx.recv().await {
-					Ok(e) => e,
+				let seq = match rx.recv().await {
+					Ok(seq) => seq,
 					Err(RecvError::Lagged(n)) => {
 						debug!(
 							target: "eth-pubsub",
@@ -417,6 +417,13 @@ fn journal_logs_stream(
 						return None;
 					}
 					Err(RecvError::Closed) => return None,
+				};
+				let Some(entry) = journal.entry(seq) else {
+					debug!(
+						target: "eth-pubsub",
+						"Closing logs subscription; its entry left the logs journal before it was read",
+					);
+					return None;
 				};
 
 				if !entry.complete {
@@ -454,13 +461,15 @@ mod tests {
 		}
 	}
 
-	fn entry(seq: u64, complete: bool, addresses: &[u8]) -> Arc<LogsJournalEntry> {
-		Arc::new(LogsJournalEntry {
-			seq,
-			complete,
-			logs: addresses.iter().map(|&a| log(a)).collect(),
-			evicted: Default::default(),
-		})
+	fn logs_of(addresses: &[u8]) -> Vec<Log> {
+		addresses.iter().map(|&a| log(a)).collect()
+	}
+
+	fn journal(max_entries: usize) -> Arc<LogsJournal> {
+		Arc::new(LogsJournal::without_worker(crate::LogsJournalConfig {
+			max_entries,
+			..Default::default()
+		}))
 	}
 
 	fn addresses(results: Vec<PubSubResult>) -> Vec<u8> {
@@ -475,17 +484,17 @@ mod tests {
 
 	#[test]
 	fn journal_logs_stream_yields_matching_logs_in_order_and_stops_at_incomplete_entry() {
-		let (tx, rx) = broadcast::channel(8);
+		let journal = journal(8);
 		let params = FilteredParams::new(Filter {
 			address: Some(VariadicValue::Single(H160::repeat_byte(1))),
 			..Default::default()
 		});
-		let stream = journal_logs_stream(rx, params);
-		tx.send(entry(0, true, &[1, 2, 1, 1])).unwrap();
-		tx.send(entry(1, true, &[2, 2])).unwrap(); // nothing matches
-		tx.send(entry(2, true, &[2, 1])).unwrap();
-		tx.send(entry(3, false, &[1])).unwrap(); // closes the subscription
-		tx.send(entry(4, true, &[1])).unwrap();
+		let stream = journal_logs_stream(journal.clone(), params);
+		journal.push(true, logs_of(&[1, 2, 1, 1]));
+		journal.push(true, logs_of(&[2, 2])); // nothing matches
+		journal.push(true, logs_of(&[2, 1]));
+		journal.push(false, logs_of(&[1])); // closes the subscription
+		journal.push(true, logs_of(&[1]));
 
 		let results = futures::executor::block_on(stream.collect::<Vec<_>>());
 		assert_eq!(addresses(results), vec![1, 1, 1, 1]);
@@ -493,12 +502,11 @@ mod tests {
 
 	#[test]
 	fn journal_logs_stream_closes_when_lagged() {
-		let (tx, rx) = broadcast::channel(2);
-		let stream = journal_logs_stream(rx, FilteredParams::default());
-		for seq in 0..3 {
-			tx.send(entry(seq, true, &[1])).unwrap();
+		let journal = journal(2);
+		let stream = journal_logs_stream(journal.clone(), FilteredParams::default());
+		for _ in 0..3 {
+			journal.push(true, logs_of(&[1]));
 		}
-		drop(tx);
 
 		let results = futures::executor::block_on(stream.collect::<Vec<_>>());
 		assert!(results.is_empty());
@@ -506,14 +514,28 @@ mod tests {
 
 	#[test]
 	fn journal_logs_stream_closes_once_its_entry_is_evicted() {
-		let (tx, rx) = broadcast::channel(8);
-		let mut stream = Box::pin(journal_logs_stream(rx, FilteredParams::default()));
-		let first = entry(0, true, &[1, 1]);
-		tx.send(first.clone()).unwrap();
-		tx.send(entry(1, true, &[1])).unwrap();
+		let journal = journal(1);
+		let mut stream = Box::pin(journal_logs_stream(
+			journal.clone(),
+			FilteredParams::default(),
+		));
+		journal.push(true, logs_of(&[1, 1]));
 
 		assert!(futures::executor::block_on(stream.next()).is_some());
-		first.evicted.store(true, Ordering::Relaxed);
+		journal.push(true, logs_of(&[1])); // evicts the entry being sent
+		assert!(futures::executor::block_on(stream.next()).is_none());
+	}
+
+	#[test]
+	fn journal_logs_stream_closes_when_its_entry_left_before_it_was_read() {
+		let journal = journal(1);
+		let mut stream = Box::pin(journal_logs_stream(
+			journal.clone(),
+			FilteredParams::default(),
+		));
+		journal.push(true, logs_of(&[1]));
+		journal.push(true, logs_of(&[2])); // evicts the first entry, still unread
+
 		assert!(futures::executor::block_on(stream.next()).is_none());
 	}
 
