@@ -545,14 +545,15 @@ impl<T: Config> Pallet<T> {
 			TransactionAction::Call(to) => Some(to),
 			TransactionAction::Create => None,
 		};
-		let is_zero_balance_callable = T::FeelessCallFilter::is_zero_balance_callable(
-			origin,
-			target,
-			&transaction_data.input,
-			transaction_data.gas_limit,
-			base_fee,
-		);
-		let is_feeless = T::FeelessCallFilter::is_feeless(origin, target, &transaction_data.input);
+		let (is_zero_balance_callable, is_feeless) =
+			pallet_evm::fee_exemptions::<T::FeelessCallFilter>(
+				origin,
+				target,
+				&transaction_data.input,
+				transaction_data.gas_limit,
+				base_fee,
+				!transaction_data.authorization_list.is_empty(),
+			);
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(
 			CheckEvmTransactionConfig {
@@ -1014,14 +1015,15 @@ impl<T: Config> Pallet<T> {
 			TransactionAction::Call(to) => Some(to),
 			TransactionAction::Create => None,
 		};
-		let is_zero_balance_callable = T::FeelessCallFilter::is_zero_balance_callable(
-			origin,
-			target,
-			&transaction_data.input,
-			transaction_data.gas_limit,
-			base_fee,
-		);
-		let is_feeless = T::FeelessCallFilter::is_feeless(origin, target, &transaction_data.input);
+		let (is_zero_balance_callable, is_feeless) =
+			pallet_evm::fee_exemptions::<T::FeelessCallFilter>(
+				origin,
+				target,
+				&transaction_data.input,
+				transaction_data.gas_limit,
+				base_fee,
+				!transaction_data.authorization_list.is_empty(),
+			);
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(
 			CheckEvmTransactionConfig {

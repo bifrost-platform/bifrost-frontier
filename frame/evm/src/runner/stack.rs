@@ -495,14 +495,14 @@ where
 		weight = weight.saturating_add(inner_weight);
 
 		// Check if this call can be submitted with zero native balance (skip balance check)
-		let is_zero_balance_callable = T::FeelessCallFilter::is_zero_balance_callable(
+		let (is_zero_balance_callable, is_feeless) = crate::fee_exemptions::<T::FeelessCallFilter>(
 			source,
 			target,
 			&input,
 			U256::from(gas_limit),
 			base_fee,
+			!authorization_list.is_empty(),
 		);
-		let is_feeless = T::FeelessCallFilter::is_feeless(source, target, &input);
 
 		let _ = fp_evm::CheckEvmTransaction::<Self::Error>::new(
 			fp_evm::CheckEvmTransactionConfig {
@@ -576,7 +576,9 @@ where
 		// is_zero_balance_callable is used for pool validation to skip balance checks
 		// (e.g., for ERC20 fee users), while is_feeless is used here to determine
 		// if gas should actually be zero.
-		let is_feeless = T::FeelessCallFilter::is_feeless(source, Some(target), &input);
+		// Bifrost: as in `fee_exemptions`, authorizations make a feeless call pay.
+		let is_feeless = authorization_list.is_empty()
+			&& T::FeelessCallFilter::is_feeless(source, Some(target), &input);
 		let effective_max_fee_per_gas = if is_feeless {
 			Some(U256::zero())
 		} else {

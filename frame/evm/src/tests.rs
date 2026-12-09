@@ -2677,3 +2677,42 @@ mod state_override_test {
 		});
 	}
 }
+
+#[test]
+fn feeless_call_with_authorizations_pays() {
+	/// Every call is feeless.
+	struct Feeless;
+	impl FeelessCallFilter for Feeless {
+		fn is_zero_balance_callable(_: H160, _: Option<H160>, _: &[u8], _: U256, _: U256) -> bool {
+			true
+		}
+		fn is_feeless(_: H160, _: Option<H160>, _: &[u8]) -> bool {
+			true
+		}
+	}
+	/// Every caller pays in another way, such as an ERC20 fee token.
+	struct PaysElsewhere;
+	impl FeelessCallFilter for PaysElsewhere {
+		fn is_zero_balance_callable(_: H160, _: Option<H160>, _: &[u8], _: U256, _: U256) -> bool {
+			true
+		}
+		fn is_feeless(_: H160, _: Option<H160>, _: &[u8]) -> bool {
+			false
+		}
+	}
+	fn exemptions<F: FeelessCallFilter>(has_authorizations: bool) -> (bool, bool) {
+		fee_exemptions::<F>(
+			H160::zero(),
+			None,
+			&[],
+			U256::zero(),
+			U256::zero(),
+			has_authorizations,
+		)
+	}
+
+	assert_eq!(exemptions::<Feeless>(false), (true, true));
+	assert_eq!(exemptions::<Feeless>(true), (false, false));
+	assert_eq!(exemptions::<PaysElsewhere>(true), (true, false));
+	assert_eq!(exemptions::<()>(true), (false, false));
+}
