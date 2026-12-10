@@ -377,7 +377,16 @@ where
 					}
 				};
 
-				let logs = journal_logs_matching(&entries, &params, max_past_logs)?;
+				let Ok(logs) = journal_logs_matching(&entries, &params, max_past_logs) else {
+					// Bifrost: the cursor only moves on success, so every later poll would fail the
+					// same way until the journal drops the cursor. Drop the filter now instead.
+					if let Ok(locked) = &mut self.filter_pool.lock() {
+						let _ = locked.remove(&key);
+					}
+					return Err(internal_err(format!(
+						"query returned more than {max_past_logs} results; recreate the filter"
+					)));
+				};
 
 				if let Ok(locked) = &mut self.filter_pool.lock() {
 					if let Some(pool_item) = locked.get_mut(&key) {
