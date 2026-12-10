@@ -952,6 +952,8 @@ fn create_force_address(
 		let measured_proof_size_before = get_proof_size().unwrap_or_default();
 		let precompiles = T::PrecompilesValue::get();
 		let (base_fee, weight) = T::FeeCalculator::min_gas_price();
+		let account_id = T::AddressMapping::into_account_id(source);
+		let nonce_before = T::AccountProvider::account_nonce(&account_id);
 
 		// Execute the call using transact_call (which increments nonce)
 		let result = Self::execute_inner(
@@ -984,8 +986,10 @@ fn create_force_address(
 
 		// Restore nonce: transact_call incremented it, but this is an internal call
 		// that should not consume a separate nonce (it's part of the parent transaction).
-		let account_id = T::AddressMapping::into_account_id(source);
-		T::AccountProvider::dec_account_nonce(&account_id);
+		// `execute_inner` can return before transact_call runs, so only undo an increment.
+		if T::AccountProvider::account_nonce(&account_id) > nonce_before {
+			T::AccountProvider::dec_account_nonce(&account_id);
+		}
 
 		result
 	}

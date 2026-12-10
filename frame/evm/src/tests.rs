@@ -1753,6 +1753,43 @@ fn eip3607_transaction_from_contract() {
 }
 
 #[test]
+fn call_as_internal_call_does_not_change_the_source_nonce() {
+	new_test_ext().execute_with(|| {
+		let nonce = |address| EVM::account_basic(&address).0.nonce;
+		let config = <Test as Config>::config().clone();
+		let contract = H160::from_str("1000000000000000000000000000000000000001").unwrap();
+		let eoa = H160::from([4u8; 20]);
+
+		// runs: transact_call increments the nonce, call_as_internal_call undoes it
+		assert!(<Test as Config>::Runner::call_as_internal_call(
+			eoa,
+			contract,
+			Vec::new(),
+			1_000_000,
+			&config
+		)
+		.is_ok());
+		assert_eq!(nonce(eoa), U256::from(1));
+
+		// EIP-3607 stops it before transact_call, so there is no increment to undo
+		match <Test as Config>::Runner::call_as_internal_call(
+			contract,
+			contract,
+			Vec::new(),
+			1_000_000,
+			&config,
+		) {
+			Err(RunnerError {
+				error: Error::TransactionMustComeFromEOA,
+				..
+			}) => (),
+			_ => panic!("Should have failed"),
+		}
+		assert_eq!(nonce(contract), U256::from(1));
+	});
+}
+
+#[test]
 fn metadata_code_gets_cached() {
 	new_test_ext().execute_with(|| {
 		let address = H160::repeat_byte(0xaa);
