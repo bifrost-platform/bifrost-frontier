@@ -1789,6 +1789,65 @@ fn call_as_internal_call_does_not_change_the_source_nonce() {
 	});
 }
 
+#[cfg(feature = "evm-tracing")]
+#[test]
+fn internal_calls_stay_out_of_the_trace() {
+	struct Count(u32);
+	impl evm::tracing::EventListener for Count {
+		fn event(&mut self, _: evm::tracing::Event) {
+			self.0 += 1;
+		}
+	}
+
+	new_test_ext().execute_with(|| {
+		let config = <Test as Config>::config().clone();
+		let contract = H160::from_str("1000000000000000000000000000000000000001").unwrap();
+		let eoa = H160::from([4u8; 20]);
+		let call = || {
+			assert!(<Test as Config>::Runner::call(
+				eoa,
+				contract,
+				Vec::new(),
+				U256::zero(),
+				1_000_000,
+				Some(FixedGasPrice::min_gas_price().0),
+				None,
+				None,
+				Vec::new(),
+				Vec::new(),
+				true,  // transactional
+				false, // not validated
+				None,
+				None,
+				None,
+				&config,
+			)
+			.is_ok());
+		};
+
+		let mut call_only = Count(0);
+		evm::tracing::using(&mut call_only, call);
+		assert!(call_only.0 > 0);
+
+		// the internal calls add nothing, and the listener is back for the call after them
+		let mut with_internal = Count(0);
+		evm::tracing::using(&mut with_internal, || {
+			assert!(<Test as Config>::Runner::view_call(eoa, contract, Vec::new(), 1_000_000, &config)
+				.is_ok());
+			assert!(<Test as Config>::Runner::call_as_internal_call(
+				eoa,
+				contract,
+				Vec::new(),
+				1_000_000,
+				&config
+			)
+			.is_ok());
+			call();
+		});
+		assert_eq!(with_internal.0, call_only.0);
+	});
+}
+
 #[test]
 fn metadata_code_gets_cached() {
 	new_test_ext().execute_with(|| {

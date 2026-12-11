@@ -61,6 +61,30 @@ use crate::{
 #[cfg(feature = "forbid-evm-reentrancy")]
 environmental::environmental!(IN_EVM: bool);
 
+/// Runs `f` with the EVM tracing listeners muted, so a call the runtime makes on its own does
+/// not end up in the trace of the transaction during which it ran.
+#[cfg(feature = "evm-tracing")]
+fn untraced<R>(f: impl FnOnce() -> R) -> R {
+	struct Mute;
+	impl evm::tracing::EventListener for Mute {
+		fn event(&mut self, _: evm::tracing::Event) {}
+	}
+	impl evm::gasometer::tracing::EventListener for Mute {
+		fn event(&mut self, _: evm::gasometer::tracing::Event) {}
+	}
+	impl evm_runtime::tracing::EventListener for Mute {
+		fn event(&mut self, _: evm_runtime::tracing::Event) {}
+	}
+	evm::tracing::using(&mut Mute, || {
+		evm::gasometer::tracing::using(&mut Mute, || evm_runtime::tracing::using(&mut Mute, f))
+	})
+}
+
+#[cfg(not(feature = "evm-tracing"))]
+fn untraced<R>(f: impl FnOnce() -> R) -> R {
+	f()
+}
+
 #[derive(Default)]
 pub struct Runner<T: Config> {
 	_marker: PhantomData<T>,
@@ -908,33 +932,35 @@ fn create_force_address(
 		// This ensures no state changes persist (including nonce increments).
 		sp_io::storage::start_transaction();
 
-		let result = Self::execute_inner(
-			source,
-			U256::zero(), // value: no ETH transfer
-			gas_limit,
-			Some(U256::zero()), // max_fee_per_gas: zero (no fees for view calls)
-			Some(U256::zero()), // max_priority_fee_per_gas
-			config,
-			&precompiles,
-			false, // is_transactional: false for view calls
-			|executor| {
-				executor.transact_call(
-					source,
-					target,
-					U256::zero(), // value
-					input,
-					gas_limit,
-					Vec::new(), // access_list
-					Vec::new(), // authorization_list
-				)
-			},
-			base_fee,
-			weight,
-			None, // weight_limit
-			None, // proof_size_base_cost
-			measured_proof_size_before,
-			None, // state_override
-		);
+		let result = untraced(|| {
+			Self::execute_inner(
+				source,
+				U256::zero(), // value: no ETH transfer
+				gas_limit,
+				Some(U256::zero()), // max_fee_per_gas: zero (no fees for view calls)
+				Some(U256::zero()), // max_priority_fee_per_gas
+				config,
+				&precompiles,
+				false, // is_transactional: false for view calls
+				|executor| {
+					executor.transact_call(
+						source,
+						target,
+						U256::zero(), // value
+						input,
+						gas_limit,
+						Vec::new(), // access_list
+						Vec::new(), // authorization_list
+					)
+				},
+				base_fee,
+				weight,
+				None, // weight_limit
+				None, // proof_size_base_cost
+				measured_proof_size_before,
+				None, // state_override
+			)
+		});
 
 		// Rollback all state changes (including nonce increment from transact_call)
 		sp_io::storage::rollback_transaction();
@@ -956,33 +982,35 @@ fn create_force_address(
 		let nonce_before = T::AccountProvider::account_nonce(&account_id);
 
 		// Execute the call using transact_call (which increments nonce)
-		let result = Self::execute_inner(
-			source,
-			U256::zero(), // value: no ETH transfer
-			gas_limit,
-			Some(U256::zero()), // max_fee_per_gas: zero (fees handled elsewhere)
-			Some(U256::zero()), // max_priority_fee_per_gas
-			config,
-			&precompiles,
-			true, // is_transactional: true to persist state changes
-			|executor| {
-				executor.transact_call(
-					source,
-					target,
-					U256::zero(), // value
-					input,
-					gas_limit,
-					Vec::new(), // access_list
-					Vec::new(), // authorization_list
-				)
-			},
-			base_fee,
-			weight,
-			None, // weight_limit
-			None, // proof_size_base_cost
-			measured_proof_size_before,
-			None, // state_override
-		);
+		let result = untraced(|| {
+			Self::execute_inner(
+				source,
+				U256::zero(), // value: no ETH transfer
+				gas_limit,
+				Some(U256::zero()), // max_fee_per_gas: zero (fees handled elsewhere)
+				Some(U256::zero()), // max_priority_fee_per_gas
+				config,
+				&precompiles,
+				true, // is_transactional: true to persist state changes
+				|executor| {
+					executor.transact_call(
+						source,
+						target,
+						U256::zero(), // value
+						input,
+						gas_limit,
+						Vec::new(), // access_list
+						Vec::new(), // authorization_list
+					)
+				},
+				base_fee,
+				weight,
+				None, // weight_limit
+				None, // proof_size_base_cost
+				measured_proof_size_before,
+				None, // state_override
+			)
+		});
 
 		// Restore nonce: transact_call incremented it, but this is an internal call
 		// that should not consume a separate nonce (it's part of the parent transaction).

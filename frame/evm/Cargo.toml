@@ -15,6 +15,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 environmental = { workspace = true, optional = true }
 ethereum = { workspace = true }
 evm = { workspace = true, features = ["with-codec", "allow_explicit_address"] }
+evm-runtime = { workspace = true, optional = true }
 hash-db = { workspace = true }
 hex-literal = { workspace = true }
 impl-trait-for-tuples = "0.2.3"
@@ -50,6 +51,7 @@ std = [
 	"ethereum/std",
 	"evm/std",
 	"evm/serde",
+	"evm-runtime?/std",
 	"hex/std",
 	"log/std",
 	"scale-codec/std",
@@ -77,3 +79,5 @@ try-runtime = [
 	"frame-system/try-runtime",
 ]
 forbid-evm-reentrancy = ["dep:environmental"]
+# Keep the calls the runtime makes on its own out of EVM traces.
+evm-tracing = ["evm/tracing", "evm-runtime/tracing"]

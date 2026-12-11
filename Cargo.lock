@@ -8046,6 +8046,7 @@ dependencies = [
  "environmental",
  "ethereum",
  "evm-legacy",
+ "evm-runtime",
  "fp-account",
  "fp-evm",
  "frame-benchmarking",
