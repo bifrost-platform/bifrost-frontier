@@ -325,6 +325,24 @@ fn ensure_paritydb_has_v3_columns(db_path: &Path) -> UpgradeResult<()> {
 	Ok(())
 }
 
+/// Opens a RocksDB database with the v3 column count, adding the columns an older
+/// (4-column) database is missing. kvdb-rocksdb cannot open an existing database with more
+/// columns than it has, so open it with the columns it has and add the rest.
+#[cfg(feature = "rocksdb")]
+fn open_rocksdb_with_v3_columns(db_path: &Path) -> io::Result<kvdb_rocksdb::Database> {
+	let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(V3_NUM_COLUMNS);
+	if let Ok(db) = kvdb_rocksdb::Database::open(&db_cfg, db_path) {
+		return Ok(db);
+	}
+
+	let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(V2_NUM_COLUMNS);
+	let mut db = kvdb_rocksdb::Database::open(&db_cfg, db_path)?;
+	for _ in V2_NUM_COLUMNS..V3_NUM_COLUMNS {
+		db.add_column()?;
+	}
+	Ok(db)
+}
+
 /// Migration from version1 to version2:
 /// - The format of the Ethereum<>Substrate block mapping changed to support equivocation.
 /// - Migrating schema from One-to-one to One-to-many (EthHash: Vec<SubstrateHash>) relationship.
@@ -389,10 +407,8 @@ pub(crate) fn migrate_1_to_2_rocks_db<Block: BlockT, C: HeaderBackend<Block>>(
 		Ok(())
 	};
 
-	// Open with V3_NUM_COLUMNS to handle both v1 DBs (will create missing columns)
-	// and test DBs that were created with 5 columns.
-	let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(V3_NUM_COLUMNS);
-	let db = kvdb_rocksdb::Database::open(&db_cfg, db_path)?;
+	// Handles both v1 DBs (4 columns) and DBs that already have 5 columns.
+	let db = open_rocksdb_with_v3_columns(db_path)?;
 
 	// Get all the block hashes we need to update
 	let ethereum_hashes: Vec<_> = db
@@ -582,8 +598,7 @@ pub(crate) fn migrate_2_to_3_rocks_db<Block: BlockT, C: HeaderBackend<Block>>(
 		Ok(())
 	};
 
-	let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(V3_NUM_COLUMNS);
-	let db = kvdb_rocksdb::Database::open(&db_cfg, db_path)?;
+	let db = open_rocksdb_with_v3_columns(db_path)?;
 
 	// Get all the block mapping entries
 	let entries: Vec<_> = db
@@ -815,6 +830,94 @@ mod tests {
 		assert_eq!(decoded_eth, eth_hash);
 
 		// Version file updated to current.
+		assert_eq!(super::current_version(&db_path).expect("version"), 3u32);
+	}
+
+	#[cfg(feature = "rocksdb")]
+	#[test]
+	fn upgrade_2_to_3_rocksdb_adds_missing_column_then_backfills() {
+		let tmp = tempdir().expect("create a temporary directory");
+		let db_path = tmp.path().to_owned();
+
+		let (client, _) = TestClientBuilder::new()
+			.build_with_native_executor::<substrate_test_runtime_client::runtime::RuntimeApi, _>(
+			None,
+		);
+		let client = Arc::new(client);
+
+		// Build/import one block so we have a known block hash -> block number mapping.
+		let chain_info = client.chain_info();
+		let mut builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(chain_info.best_hash)
+			.with_parent_block_number(chain_info.best_number)
+			.build()
+			.expect("build block");
+		builder
+			.push_storage_change(vec![1], None)
+			.expect("push storage change");
+		let block = builder.build().expect("build").block;
+		let substrate_hash = block.header.hash();
+		let block_number_u64: u64 = *block.header.number();
+		executor::block_on(client.import(BlockOrigin::Own, block)).expect("import block");
+
+		// Create an "old" RocksDB (v2) with 4 columns and a v2-style BLOCK_MAPPING entry,
+		// as written by a node that ran a v2 client.
+		let eth_hash = H256::random();
+		{
+			let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(super::V2_NUM_COLUMNS);
+			let db = kvdb_rocksdb::Database::open(&db_cfg, &db_path).expect("create v2 rocksdb");
+			let mut transaction = db.transaction();
+			transaction.put_vec(
+				crate::kv::columns::BLOCK_MAPPING,
+				&eth_hash.encode(),
+				vec![substrate_hash].encode(), // v2 encoding: Vec<Block::Hash>
+			);
+			db.write(transaction).expect("commit v2 block mapping");
+		} // DB closed here
+
+		// kvdb-rocksdb cannot open an existing database with more columns than it has.
+		{
+			let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(super::V3_NUM_COLUMNS);
+			assert!(
+				kvdb_rocksdb::Database::open(&db_cfg, &db_path).is_err(),
+				"expected v3 open to fail on a 4-column db"
+			);
+		}
+
+		// Write version file to indicate v2.
+		let mut version_file = std::fs::File::create(super::version_file_path(&db_path))
+			.expect("db version file created");
+		version_file.write_all(b"2").expect("write version 2");
+
+		// Run upgrade: should add the new column and backfill block_number -> eth_hash mapping.
+		let source = sc_client_db::DatabaseSource::RocksDb {
+			path: db_path.clone(),
+			cache_size: 0,
+		};
+		super::upgrade_db::<OpaqueBlock, _>(client, &db_path, &source).expect("upgrade v2->v3");
+
+		// Verify the DB now opens with the v3 column count and holds both mappings.
+		let db_cfg = kvdb_rocksdb::DatabaseConfig::with_columns(super::V3_NUM_COLUMNS);
+		let db = kvdb_rocksdb::Database::open(&db_cfg, &db_path).expect("open v3 rocksdb");
+		assert_eq!(db.num_columns(), super::V3_NUM_COLUMNS);
+
+		let raw = db
+			.get(crate::kv::columns::BLOCK_MAPPING, &eth_hash.encode())
+			.expect("get block mapping")
+			.expect("block mapping exists");
+		let decoded: Vec<<OpaqueBlock as BlockT>::Hash> =
+			Vec::decode(&mut &raw[..]).expect("decode Vec<Block::Hash>");
+		assert_eq!(decoded, vec![substrate_hash]);
+
+		let raw = db
+			.get(
+				crate::kv::columns::BLOCK_NUMBER_MAPPING,
+				&block_number_u64.encode(),
+			)
+			.expect("get block number mapping")
+			.expect("block number mapping exists");
+		assert_eq!(H256::decode(&mut &raw[..]).expect("decode H256"), eth_hash);
+
 		assert_eq!(super::current_version(&db_path).expect("version"), 3u32);
 	}
 
