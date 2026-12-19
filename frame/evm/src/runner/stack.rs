@@ -1611,23 +1611,26 @@ where
 				ExternalOperation::IsEmpty => {
 					weight_info.try_record_proof_size_or_fail(IS_EMPTY_CHECK_PROOF_SIZE)?
 				}
-				ExternalOperation::Write(len) => {
+				ExternalOperation::Write(_) => {
 					weight_info.try_record_proof_size_or_fail(WRITE_PROOF_SIZE)?;
-
-					if let Some(storage_meter) = self.storage_meter.as_mut() {
-						// Record the number of bytes written to storage when deploying a contract.
-						let storage_growth = ACCOUNT_CODES_KEY_SIZE
-							.saturating_add(ACCOUNT_CODES_METADATA_PROOF_SIZE)
-							.saturating_add(len.as_u64());
-						storage_meter
-							.record(storage_growth)
-							.map_err(|_| ExitError::OutOfGas)?;
-					}
 				}
 				ExternalOperation::DelegationResolution(address) => {
 					Self::record_address_code_read(address, weight_info, recorded, size_limit)?;
 				}
 			};
+		}
+
+		// Record the number of bytes written to storage when deploying a contract. Like
+		// `record_external_cost`, this does not depend on weight being metered.
+		if let ExternalOperation::Write(len) = op {
+			if let Some(storage_meter) = self.storage_meter.as_mut() {
+				let storage_growth = ACCOUNT_CODES_KEY_SIZE
+					.saturating_add(ACCOUNT_CODES_METADATA_PROOF_SIZE)
+					.saturating_add(len.as_u64());
+				storage_meter
+					.record(storage_growth)
+					.map_err(|_| ExitError::OutOfGas)?;
+			}
 		}
 		Ok(())
 	}
@@ -1771,18 +1774,16 @@ where
 		proof_size: Option<u64>,
 		storage_growth: Option<u64>,
 	) -> Result<(), ExitError> {
-		let weight_info = if let (Some(weight_info), _) = self.info_mut() {
-			weight_info
-		} else {
-			return Ok(());
-		};
-
-		if let Some(amount) = ref_time {
-			weight_info.try_record_ref_time_or_fail(amount)?;
+		if let (Some(weight_info), _) = self.info_mut() {
+			if let Some(amount) = ref_time {
+				weight_info.try_record_ref_time_or_fail(amount)?;
+			}
+			if let Some(amount) = proof_size {
+				weight_info.try_record_proof_size_or_fail(amount)?;
+			}
 		}
-		if let Some(amount) = proof_size {
-			weight_info.try_record_proof_size_or_fail(amount)?;
-		}
+		// Storage growth is metered apart from weight: a transaction without a weight limit
+		// (e.g. `GasLimitPovSizeRatio` = 0) still pays for the storage it adds.
 		if let Some(storage_meter) = self.storage_meter.as_mut() {
 			if let Some(amount) = storage_growth {
 				storage_meter

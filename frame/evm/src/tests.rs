@@ -797,6 +797,69 @@ mod storage_growth_test {
 		});
 	}
 
+	/// Without a weight limit (as when `GasLimitPovSizeRatio` is 0), deployment still pays for
+	/// the code it stores.
+	#[test]
+	fn contract_deployment_without_weight_limit_charges_storage_growth() {
+		new_test_ext().execute_with(|| {
+			let result = <Test as Config>::Runner::create(
+				H160::default(),
+				hex::decode(PROOF_SIZE_TEST_CALLEE_CONTRACT_BYTECODE.trim_end()).unwrap(),
+				U256::zero(),
+				85_000,
+				Some(FixedGasPrice::min_gas_price().0),
+				None,
+				None,
+				Vec::new(),
+				Vec::new(),
+				true,
+				true,
+				None, // no weight limit
+				None,
+				<Test as Config>::config(),
+			)
+			.expect("create succeeds");
+
+			assert_eq!(
+				result.exit_reason,
+				crate::ExitReason::Succeed(ExitSucceed::Returned)
+			);
+			assert_eq!(
+				result.used_gas.effective.as_u64(),
+				expected_contract_create_storage_growth_gas(
+					PROOF_SIZE_CALLEE_CONTRACT_BYTECODE_LEN
+				)
+			);
+		});
+	}
+
+	/// Storage growth a precompile reports is metered even without weight metering.
+	#[test]
+	fn external_storage_growth_is_metered_without_weight_limit() {
+		use evm::executor::stack::{StackState, StackSubstateMetadata};
+
+		new_test_ext().execute_with(|| {
+			let vicinity = fp_evm::Vicinity {
+				gas_price: U256::zero(),
+				origin: H160::default(),
+			};
+			let metadata = StackSubstateMetadata::new(1_000_000, <Test as Config>::config());
+			let mut state = crate::runner::stack::SubstrateStackState::<Test>::new(
+				&vicinity,
+				metadata,
+				None, // no weight info
+				Some(1_000),
+				None,
+			);
+
+			assert!(state.record_external_cost(None, None, Some(600)).is_ok());
+			assert_eq!(
+				state.record_external_cost(None, None, Some(401)),
+				Err(crate::ExitError::OutOfGas)
+			);
+		});
+	}
+
 	// Test that contract creation with code initialization that results in new storage entries
 	// succeeds when the necessary storage growth gas is provided.
 	#[test]
