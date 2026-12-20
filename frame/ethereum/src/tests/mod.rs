@@ -96,3 +96,81 @@ fn block_with_pre_log_is_rejected() {
 		Ethereum::on_initialize(2);
 	});
 }
+
+#[test]
+fn only_extension_versions_from_1_count_their_weight() {
+	use fp_self_contained::CheckedSignature;
+	use frame_support::weights::Weight;
+	use scale_codec::{Decode, DecodeWithMemTracking, Encode};
+	use scale_info::TypeInfo;
+	use sp_runtime::{
+		generic::{self, ExtrinsicFormat},
+		impl_tx_ext_default,
+		traits::{ExtensionVariant, PipelineAtVers, TransactionExtension},
+		AccountId32,
+	};
+
+	#[derive(
+		Encode,
+		Decode,
+		DecodeWithMemTracking,
+		Clone,
+		Eq,
+		PartialEq,
+		Debug,
+		TypeInfo
+	)]
+	struct Weighs7;
+	impl TransactionExtension<RuntimeCall> for Weighs7 {
+		const IDENTIFIER: &'static str = "Weighs7";
+		type Implicit = ();
+		type Val = ();
+		type Pre = ();
+		fn weight(&self, _: &RuntimeCall) -> Weight {
+			Weight::from_parts(7, 0)
+		}
+		impl_tx_ext_default!(RuntimeCall; validate prepare);
+	}
+	type V1 = PipelineAtVers<1, Weighs7>;
+	type Checked = CheckedExtrinsic<AccountId32, RuntimeCall, Weighs7, H160, V1>;
+
+	let call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+	let extension_weight = |signed| {
+		Checked {
+			signed,
+			function: call.clone(),
+		}
+		.get_dispatch_info()
+		.extension_weight
+	};
+	let seven = Weight::from_parts(7, 0);
+
+	let delegated = |format| extension_weight(CheckedSignature::GenericDelegated(format));
+	let v1 = ExtrinsicFormat::General(ExtensionVariant::Other(V1::new(Weighs7)));
+	assert_eq!(delegated(v1), seven);
+	// Version 0 and the other formats keep Frontier's zero.
+	let signed = ExtrinsicFormat::Signed(AccountId32::new([1; 32]), Weighs7);
+	assert_eq!(delegated(signed), Weight::zero());
+	assert_eq!(
+		delegated(ExtrinsicFormat::General(ExtensionVariant::V0(Weighs7))),
+		Weight::zero()
+	);
+	assert_eq!(delegated(ExtrinsicFormat::Bare), Weight::zero());
+	assert_eq!(
+		extension_weight(CheckedSignature::SelfContained(H160::zero())),
+		Weight::zero()
+	);
+
+	let unchecked = |extension| {
+		fp_self_contained::UncheckedExtrinsic::<AccountId32, RuntimeCall, (), Weighs7, V1>(
+			generic::UncheckedExtrinsic::from_parts(
+				call.clone(),
+				generic::Preamble::General(extension),
+			),
+		)
+		.get_dispatch_info()
+		.extension_weight
+	};
+	assert_eq!(unchecked(ExtensionVariant::Other(V1::new(Weighs7))), seven);
+	assert_eq!(unchecked(ExtensionVariant::V0(Weighs7)), Weight::zero());
+}

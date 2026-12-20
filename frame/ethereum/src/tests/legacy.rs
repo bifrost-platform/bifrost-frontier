@@ -766,3 +766,33 @@ fn proof_size_base_cost_should_keep_the_same_in_execution_and_estimate() {
 		);
 	});
 }
+
+#[test]
+fn self_contained_call_is_accepted_only_as_a_bare_extrinsic() {
+	use fp_self_contained::UncheckedExtrinsic;
+	use sp_runtime::{
+		generic::{self, Preamble},
+		traits::{Checkable, ExtensionVariant, IdentityLookup},
+		AccountId32, MultiSignature,
+	};
+
+	let (pairs, mut ext) = new_test_ext(1);
+	ext.execute_with(|| {
+		let call: RuntimeCall = crate::Call::<Test>::transact {
+			transaction: legacy_erc20_creation_transaction(&pairs[0]),
+		}
+		.into();
+		let check = |preamble| {
+			UncheckedExtrinsic::<AccountId32, _, MultiSignature, SignedExtra>(
+				generic::UncheckedExtrinsic::from_parts(call.clone(), preamble),
+			)
+			.check(&IdentityLookup::<AccountId32>::default())
+			.err()
+		};
+
+		assert_eq!(check(Preamble::Bare(4)), None);
+		let spec_version = frame_system::CheckSpecVersion::<Test>::new();
+		let general = Preamble::General(ExtensionVariant::V0((spec_version,)));
+		assert_eq!(check(general), Some(InvalidTransaction::BadProof.into()));
+	});
+}

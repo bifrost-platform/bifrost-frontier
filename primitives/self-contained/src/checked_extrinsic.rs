@@ -22,8 +22,8 @@ use sp_runtime::{
 	generic::ExtrinsicFormat,
 	traits::{
 		transaction_extension::TransactionExtension, Applyable, AsTransactionAuthorizedOrigin,
-		DispatchInfoOf, DispatchTransaction, Dispatchable, MaybeDisplay, Member, Pipeline,
-		PostDispatchInfoOf, ValidateUnsigned,
+		DispatchInfoOf, DispatchTransaction, Dispatchable, ExtensionVariant, InvalidVersion,
+		MaybeDisplay, Member, Pipeline, PostDispatchInfoOf, ValidateUnsigned,
 	},
 	transaction_validity::{
 		InvalidTransaction, TransactionSource, TransactionValidity, TransactionValidityError,
@@ -34,8 +34,13 @@ use sp_runtime::{
 use crate::SelfContainedCall;
 
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub enum CheckedSignature<AccountId, Extension, SelfContainedSignedInfo> {
-	GenericDelegated(ExtrinsicFormat<AccountId, Extension>),
+pub enum CheckedSignature<
+	AccountId,
+	Extension,
+	SelfContainedSignedInfo,
+	ExtensionOtherVersions = InvalidVersion,
+> {
+	GenericDelegated(ExtrinsicFormat<AccountId, Extension, ExtensionOtherVersions>),
 	SelfContained(SelfContainedSignedInfo),
 }
 
@@ -43,25 +48,57 @@ pub enum CheckedSignature<AccountId, Extension, SelfContainedSignedInfo> {
 /// existence implies that it has been checked and is good, particularly with
 /// regards to the signature.
 #[derive(Clone, Eq, PartialEq, Debug)]
-pub struct CheckedExtrinsic<AccountId, Call, Extension, SelfContainedSignedInfo> {
+pub struct CheckedExtrinsic<
+	AccountId,
+	Call,
+	Extension,
+	SelfContainedSignedInfo,
+	ExtensionOtherVersions = InvalidVersion,
+> {
 	/// Who this purports to be from and the number of extrinsics have come before
 	/// from the same signer, if anyone (note this is not a signature).
-	pub signed: CheckedSignature<AccountId, Extension, SelfContainedSignedInfo>,
+	pub signed:
+		CheckedSignature<AccountId, Extension, SelfContainedSignedInfo, ExtensionOtherVersions>,
 
 	/// The function that should be called.
 	pub function: Call,
 }
 
-impl<AccountId, Call: GetDispatchInfo, Extension, SelfContainedSignedInfo> GetDispatchInfo
-	for CheckedExtrinsic<AccountId, Call, Extension, SelfContainedSignedInfo>
+impl<AccountId, Call, Extension, SelfContainedSignedInfo, ExtensionOtherVersions> GetDispatchInfo
+	for CheckedExtrinsic<
+		AccountId,
+		Call,
+		Extension,
+		SelfContainedSignedInfo,
+		ExtensionOtherVersions,
+	>
+where
+	Call: GetDispatchInfo + Dispatchable,
+	ExtensionOtherVersions: Pipeline<Call>,
 {
+	/// Includes the weight of the transaction extensions only for the pipelines of version 1 and
+	/// up. Version 0 transactions leave it out, as Frontier always has, so their weight and fee
+	/// stay as they were.
 	fn get_dispatch_info(&self) -> DispatchInfo {
-		self.function.get_dispatch_info()
+		let mut info = self.function.get_dispatch_info();
+		if let CheckedSignature::GenericDelegated(ExtrinsicFormat::General(
+			ExtensionVariant::Other(extension),
+		)) = &self.signed
+		{
+			info.extension_weight = extension.weight(&self.function);
+		}
+		info
 	}
 }
 
-impl<AccountId, Call, Extension, SelfContainedSignedInfo, Origin> Applyable
-	for CheckedExtrinsic<AccountId, Call, Extension, SelfContainedSignedInfo>
+impl<AccountId, Call, Extension, SelfContainedSignedInfo, ExtensionOtherVersions, Origin> Applyable
+	for CheckedExtrinsic<
+		AccountId,
+		Call,
+		Extension,
+		SelfContainedSignedInfo,
+		ExtensionOtherVersions,
+	>
 where
 	AccountId: Member + MaybeDisplay,
 	Call: Member
@@ -69,6 +106,7 @@ where
 		+ Encode
 		+ SelfContainedCall<SignedInfo = SelfContainedSignedInfo>,
 	Extension: TransactionExtension<Call>,
+	ExtensionOtherVersions: Pipeline<Call>,
 	Origin: From<Option<AccountId>> + AsTransactionAuthorizedOrigin,
 	SelfContainedSignedInfo: Send + Sync + 'static,
 {

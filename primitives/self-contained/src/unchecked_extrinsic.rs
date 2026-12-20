@@ -19,13 +19,14 @@ use frame_support::{
 	dispatch::{DispatchInfo, GetDispatchInfo},
 	traits::{InherentBuilder, SignedTransactionBuilder},
 };
-use scale_codec::{Decode, DecodeWithMemTracking, Encode, Error as CodecError};
-use scale_info::TypeInfo;
+use scale_codec::{Decode, DecodeWithMemTracking, Encode, Error as CodecError, Input};
+use scale_info::{meta_type, prelude::vec, Path, Type, TypeInfo, TypeParameter};
 use sp_runtime::{
 	generic::{self, Preamble},
 	traits::{
-		self, Checkable, Dispatchable, ExtrinsicCall, ExtrinsicLike, ExtrinsicMetadata,
-		IdentifyAccount, LazyExtrinsic, MaybeDisplay, Member, TransactionExtension,
+		self, Checkable, DecodeWithVersionWithMemTracking, Dispatchable, ExtensionVariant,
+		ExtrinsicCall, ExtrinsicLike, ExtrinsicMetadata, IdentifyAccount, InvalidVersion,
+		LazyExtrinsic, MaybeDisplay, Member, Pipeline, PipelineVersion, TransactionExtension,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError},
 	Debug, OpaqueExtrinsic,
@@ -35,21 +36,79 @@ use crate::{CheckedExtrinsic, CheckedSignature, SelfContainedCall};
 
 /// A extrinsic right from the external world. This is unchecked and so
 /// can contain a signature.
-#[derive(
-	PartialEq,
-	Eq,
-	Clone,
-	Encode,
-	Decode,
-	DecodeWithMemTracking,
-	Debug,
-	TypeInfo
-)]
-pub struct UncheckedExtrinsic<Address, Call, Signature, Extension>(
-	pub generic::UncheckedExtrinsic<Address, Call, Signature, Extension>,
-);
+///
+/// `ExtensionOtherVersions` are the transaction extension pipelines a general (v5) transaction
+/// may use besides version 0, as in [`generic::UncheckedExtrinsic`].
+#[derive(PartialEq, Eq, Clone, Encode, Debug)]
+pub struct UncheckedExtrinsic<
+	Address,
+	Call,
+	Signature,
+	Extension,
+	ExtensionOtherVersions = InvalidVersion,
+>(pub generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>);
 
-impl<Address, Call, Signature, Extension> UncheckedExtrinsic<Address, Call, Signature, Extension> {
+// Written out to describe the type as it was before `ExtensionOtherVersions`: a skipped type
+// parameter would still be listed, so every runtime's metadata would change.
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> TypeInfo
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
+where
+	Address: TypeInfo + 'static,
+	Call: TypeInfo + 'static,
+	Signature: TypeInfo + 'static,
+	Extension: TypeInfo + 'static,
+	ExtensionOtherVersions: TypeInfo + 'static,
+{
+	type Identity = Self;
+
+	fn type_info() -> Type {
+		Type::builder()
+			.path(Path::new("UncheckedExtrinsic", module_path!()))
+			.type_params(vec![
+				TypeParameter::new("Address", Some(meta_type::<Address>())),
+				TypeParameter::new("Call", Some(meta_type::<Call>())),
+				TypeParameter::new("Signature", Some(meta_type::<Signature>())),
+				TypeParameter::new("Extension", Some(meta_type::<Extension>())),
+			])
+			.docs(&[
+				"A extrinsic right from the external world. This is unchecked and so",
+				"can contain a signature.",
+			])
+			.composite(scale_info::build::Fields::unnamed().field(|f| {
+				f.ty::<generic::UncheckedExtrinsic<
+					Address,
+					Call,
+					Signature,
+					Extension,
+					ExtensionOtherVersions,
+				>>()
+				.type_name("generic::UncheckedExtrinsic<Address, Call, Signature, Extension>")
+			}))
+	}
+}
+
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> Decode
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
+where
+	generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>:
+		Decode,
+{
+	fn decode<I: Input>(input: &mut I) -> Result<Self, CodecError> {
+		generic::UncheckedExtrinsic::decode(input).map(Self)
+	}
+}
+
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> DecodeWithMemTracking
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
+where
+	generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>:
+		DecodeWithMemTracking,
+{
+}
+
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions>
+	UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
+{
 	/// New instance of a signed extrinsic aka "transaction".
 	pub fn new_signed(
 		function: Call,
@@ -68,16 +127,23 @@ impl<Address, Call, Signature, Extension> UncheckedExtrinsic<Address, Call, Sign
 	}
 }
 
-impl<Address: TypeInfo, Call: TypeInfo, Signature: TypeInfo, Extension: TypeInfo> ExtrinsicLike
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<
+		Address: TypeInfo,
+		Call: TypeInfo,
+		Signature: TypeInfo,
+		Extension: TypeInfo,
+		ExtensionOtherVersions,
+	> ExtrinsicLike
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 {
 	fn is_bare(&self) -> bool {
 		ExtrinsicLike::is_bare(&self.0)
 	}
 }
 
-impl<Address, AccountId, Call, Signature, Extension, Lookup> Checkable<Lookup>
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, AccountId, Call, Signature, Extension, ExtensionOtherVersions, Lookup>
+	Checkable<Lookup>
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Address: Member + MaybeDisplay,
 	Call: Encode + Member + SelfContainedCall,
@@ -87,12 +153,19 @@ where
 	AccountId: Member + MaybeDisplay,
 	Lookup: traits::Lookup<Source = Address, Target = AccountId>,
 {
-	type Checked =
-		CheckedExtrinsic<AccountId, Call, Extension, <Call as SelfContainedCall>::SignedInfo>;
+	type Checked = CheckedExtrinsic<
+		AccountId,
+		Call,
+		Extension,
+		<Call as SelfContainedCall>::SignedInfo,
+		ExtensionOtherVersions,
+	>;
 
 	fn check(self, lookup: &Lookup) -> Result<Self::Checked, TransactionValidityError> {
 		if self.0.function.is_self_contained() {
-			if matches!(self.0.preamble, Preamble::Signed(_, _, _)) {
+			// A self-contained call carries its own signature, so it comes as a bare extrinsic.
+			// Signed or general, its extension data would ride along unchecked and unpaid.
+			if !matches!(self.0.preamble, Preamble::Bare(_)) {
 				return Err(TransactionValidityError::Invalid(
 					InvalidTransaction::BadProof,
 				));
@@ -145,24 +218,30 @@ where
 	}
 }
 
-impl<Address, Call, Signature, Extension> ExtrinsicMetadata
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> ExtrinsicMetadata
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Call: Dispatchable,
 	Extension: TransactionExtension<Call>,
 {
-	const VERSIONS: &'static [u8] =
-		generic::UncheckedExtrinsic::<Address, Call, Signature, Extension>::VERSIONS;
+	const VERSIONS: &'static [u8] = generic::UncheckedExtrinsic::<
+		Address,
+		Call,
+		Signature,
+		Extension,
+		ExtensionOtherVersions,
+	>::VERSIONS;
 	type TransactionExtensionPipelines = <generic::UncheckedExtrinsic<
 		Address,
 		Call,
 		Signature,
 		Extension,
+		ExtensionOtherVersions,
 	> as ExtrinsicMetadata>::TransactionExtensionPipelines;
 }
 
-impl<Address, Call, Signature, Extension> ExtrinsicCall
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> ExtrinsicCall
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Address: TypeInfo,
 	Call: TypeInfo,
@@ -180,23 +259,30 @@ where
 	}
 }
 
-impl<Address, Call, Signature, Extension> GetDispatchInfo
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> GetDispatchInfo
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Call: GetDispatchInfo + Dispatchable,
 	Extension: TransactionExtension<Call>,
+	ExtensionOtherVersions: Pipeline<Call>,
 {
+	/// As [`CheckedExtrinsic`]: only pipelines of version 1 and up count their extension weight.
 	fn get_dispatch_info(&self) -> DispatchInfo {
-		self.0.function.get_dispatch_info()
+		let mut info = self.0.function.get_dispatch_info();
+		if let Preamble::General(ExtensionVariant::Other(extension)) = &self.0.preamble {
+			info.extension_weight = extension.weight(&self.0.function);
+		}
+		info
 	}
 }
 
 #[cfg(feature = "serde")]
-impl<Address: Encode, Signature: Encode, Call, Extension> serde::Serialize
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address: Encode, Signature: Encode, Call, Extension, ExtensionOtherVersions> serde::Serialize
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Call: Encode + Dispatchable,
 	Extension: Encode + TransactionExtension<Call>,
+	ExtensionOtherVersions: Encode + PipelineVersion,
 {
 	fn serialize<S>(&self, seq: S) -> Result<S::Ok, S::Error>
 	where
@@ -207,25 +293,26 @@ where
 }
 
 #[cfg(feature = "serde")]
-impl<'a, Address, Signature, Call, Extension> serde::Deserialize<'a>
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<'a, Address, Signature, Call, Extension, ExtensionOtherVersions> serde::Deserialize<'a>
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Address: DecodeWithMemTracking,
 	Signature: DecodeWithMemTracking,
 	Call: Dispatchable + DecodeWithMemTracking,
 	Extension: DecodeWithMemTracking + TransactionExtension<Call>,
+	ExtensionOtherVersions: DecodeWithVersionWithMemTracking,
 {
 	fn deserialize<D>(de: D) -> Result<Self, D::Error>
 	where
 		D: serde::Deserializer<'a>,
 	{
-		<generic::UncheckedExtrinsic<Address, Call, Signature, Extension>>::deserialize(de)
+		<generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>>::deserialize(de)
 			.map(Self)
 	}
 }
 
-impl<Address, Signature, Call, Extension> SignedTransactionBuilder
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Signature, Call, Extension, ExtensionOtherVersions> SignedTransactionBuilder
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
@@ -246,8 +333,8 @@ where
 	}
 }
 
-impl<Address, Signature, Call, Extension> InherentBuilder
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Signature, Call, Extension, ExtensionOtherVersions> InherentBuilder
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
 	Address: TypeInfo,
 	Signature: TypeInfo,
@@ -259,34 +346,67 @@ where
 	}
 }
 
-impl<Address, Call, Signature, Extension>
-	From<UncheckedExtrinsic<Address, Call, Signature, Extension>> for OpaqueExtrinsic
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions>
+	From<UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>>
+	for OpaqueExtrinsic
 where
 	Address: Encode,
 	Signature: Encode,
 	Call: Encode,
 	Extension: Encode,
+	ExtensionOtherVersions: Encode + PipelineVersion,
 {
-	fn from(extrinsic: UncheckedExtrinsic<Address, Call, Signature, Extension>) -> Self {
+	fn from(
+		extrinsic: UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>,
+	) -> Self {
 		extrinsic.0.into()
 	}
 }
 
-impl<Address, Call, Signature, Extension>
-	From<generic::UncheckedExtrinsic<Address, Call, Signature, Extension>>
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions>
+	From<generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>>
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 {
-	fn from(utx: generic::UncheckedExtrinsic<Address, Call, Signature, Extension>) -> Self {
+	fn from(
+		utx: generic::UncheckedExtrinsic<
+			Address,
+			Call,
+			Signature,
+			Extension,
+			ExtensionOtherVersions,
+		>,
+	) -> Self {
 		Self(utx)
 	}
 }
 
-impl<Address, Call, Signature, Extension> LazyExtrinsic
-	for UncheckedExtrinsic<Address, Call, Signature, Extension>
+impl<Address, Call, Signature, Extension, ExtensionOtherVersions> LazyExtrinsic
+	for UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>
 where
-	generic::UncheckedExtrinsic<Address, Call, Signature, Extension>: LazyExtrinsic,
+	generic::UncheckedExtrinsic<Address, Call, Signature, Extension, ExtensionOtherVersions>:
+		LazyExtrinsic,
 {
 	fn decode_unprefixed(data: &[u8]) -> Result<Self, CodecError> {
 		Ok(Self(LazyExtrinsic::decode_unprefixed(data)?))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use scale_info::TypeDef;
+
+	#[test]
+	fn type_info_is_as_before_the_extension_versions() {
+		let ty = UncheckedExtrinsic::<u8, u16, u32, u64>::type_info();
+		let params: Vec<_> = ty.type_params.iter().map(|p| p.name).collect();
+		assert_eq!(params, ["Address", "Call", "Signature", "Extension"]);
+		let TypeDef::Composite(composite) = ty.type_def else {
+			panic!("a composite type")
+		};
+		assert_eq!(
+			composite.fields[0].type_name,
+			Some("generic::UncheckedExtrinsic<Address, Call, Signature, Extension>")
+		);
 	}
 }
