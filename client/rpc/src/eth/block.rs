@@ -30,7 +30,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::{EthereumRuntimeRPCApi, TransactionStatus};
 
 use crate::{
-	eth::{rich_block_build, BlockInfo, Eth},
+	eth::{rich_block_build, BlockInfo, Eth, EthConfig},
 	internal_err,
 };
 
@@ -71,6 +71,7 @@ where
 	C: HeaderBackend<B> + StorageProvider<B, BE> + 'static,
 	BE: Backend<B> + 'static,
 	P: TransactionPool<Block = B, Hash = B::Hash> + 'static,
+	EC: EthConfig<B, C>,
 {
 	pub async fn block_by_hash(&self, hash: H256, full: bool) -> RpcResult<Option<RichBlock>> {
 		let BlockInfo {

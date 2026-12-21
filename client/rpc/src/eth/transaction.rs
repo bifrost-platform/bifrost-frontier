@@ -33,7 +33,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::EthereumRuntimeRPCApi;
 
 use crate::{
-	eth::{transaction_build, BlockInfo, Eth},
+	eth::{transaction_build, BlockInfo, Eth, EthConfig},
 	frontier_backend_client, internal_err,
 };
 
@@ -45,6 +45,7 @@ where
 	C: HeaderBackend<B> + StorageProvider<B, BE> + 'static,
 	BE: Backend<B> + 'static,
 	P: TransactionPool<Block = B, Hash = B::Hash> + 'static,
+	EC: EthConfig<B, C>,
 {
 	/// Query ERC20 fee payment information for a transaction.
 	///
@@ -128,7 +129,11 @@ where
 				for txn in ethereum_transactions {
 					let inner_hash = txn.hash();
 					if hash == inner_hash {
-						return Ok(Some(transaction_build(&txn, None, None, None)));
+						let mut transaction = transaction_build(&txn, None, None, None);
+						if let Some(sender) = EC::pending_sender(&txn) {
+							transaction.from = sender;
+						}
+						return Ok(Some(transaction));
 					}
 				}
 				// Unknown transaction.

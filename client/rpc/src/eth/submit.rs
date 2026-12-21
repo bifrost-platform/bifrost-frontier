@@ -33,7 +33,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::{ConvertTransaction, ConvertTransactionRuntimeApi, EthereumRuntimeRPCApi};
 
 use crate::{
-	eth::{format, Eth},
+	eth::{format, Eth, EthConfig},
 	internal_err, public_key,
 };
 
@@ -61,6 +61,7 @@ where
 	P: TransactionPool<Block = B, Hash = B::Hash> + 'static,
 	CT: ConvertTransaction<<B as BlockT>::Extrinsic> + 'static,
 	CIDP: CreateInherentDataProviders<B, ()> + Send + 'static,
+	EC: EthConfig<B, C>,
 {
 	fn ensure_unprotected_legacy_tx_allowed(
 		&self,
@@ -190,6 +191,17 @@ where
 			return Err(internal_err("transaction data is empty"));
 		}
 
+		let block_hash = self.client.info().best_hash;
+		if let Some(converted) = EC::convert_raw_transaction(&self.client, block_hash, &bytes) {
+			let (extrinsic, transaction_hash) = converted.map_err(internal_err)?;
+			return self
+				.pool
+				.submit_one(block_hash, TransactionSource::Local, extrinsic)
+				.map_ok(move |_| transaction_hash)
+				.map_err(|err| internal_err(format::Geth::pool_error(err)))
+				.await;
+		}
+
 		let transaction: ethereum::TransactionV3 =
 			match ethereum::EnvelopedDecodable::decode(&bytes) {
 				Ok(transaction) => transaction,
@@ -198,7 +210,6 @@ where
 		self.ensure_unprotected_legacy_tx_allowed(&transaction)?;
 		let transaction_hash = transaction.hash();
 
-		let block_hash = self.client.info().best_hash;
 		let extrinsic = self.convert_transaction(block_hash, transaction)?;
 
 		self.pool
@@ -250,12 +261,15 @@ where
 		let transactions = ethereum_txs
 			.into_iter()
 			.filter_map(|tx| {
-				let pubkey = match public_key(&tx) {
-					Ok(pk) => H160::from(H256::from(sp_crypto_hashing::keccak_256(&pk))),
-					Err(_err) => {
-						// Skip transactions with invalid public keys
-						return None;
-					}
+				let pubkey = match EC::pending_sender(&tx) {
+					Some(sender) => sender,
+					None => match public_key(&tx) {
+						Ok(pk) => H160::from(H256::from(sp_crypto_hashing::keccak_256(&pk))),
+						Err(_err) => {
+							// Skip transactions with invalid public keys
+							return None;
+						}
+					},
 				};
 
 				Some(Transaction::build_from(pubkey, &tx))

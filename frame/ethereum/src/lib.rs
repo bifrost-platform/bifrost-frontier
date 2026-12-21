@@ -530,6 +530,17 @@ impl<T: Config> Pallet<T> {
 		origin: H160,
 		transaction: &Transaction,
 	) -> TransactionValidity {
+		Self::validate_transaction_in_pool_with_config(origin, transaction, T::config())
+	}
+
+	/// The pool checks of a `transact` transaction, with `evm_config` in place of `T::config()`.
+	/// For a runtime that accepts Ethereum transactions authorized another way and charges
+	/// extra intrinsic gas for it.
+	pub fn validate_transaction_in_pool_with_config(
+		origin: H160,
+		transaction: &Transaction,
+		evm_config: &evm::Config,
+	) -> TransactionValidity {
 		let transaction_data: TransactionData = transaction.into();
 		let transaction_nonce = transaction_data.nonce;
 		let (weight_limit, proof_size_base_cost) = Self::transaction_weight(&transaction_data);
@@ -557,7 +568,7 @@ impl<T: Config> Pallet<T> {
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(
 			CheckEvmTransactionConfig {
-				evm_config: T::config(),
+				evm_config,
 				block_gas_limit: T::BlockGasLimit::get(),
 				transaction_gas_limit: T::TransactionGasLimit::get(),
 				base_fee,
@@ -642,7 +653,39 @@ impl<T: Config> Pallet<T> {
 		transaction: Transaction,
 		maybe_force_create_address: Option<H160>,
 	) -> Result<(PostDispatchInfo, CallOrCreateInfo), DispatchErrorWithPostInfo> {
-		let (to, _, info) = Self::execute(source, &transaction, None, maybe_force_create_address)?;
+		Self::apply_validated_transaction_with_config(
+			source,
+			transaction,
+			None,
+			maybe_force_create_address,
+		)
+	}
+
+	/// Applies `transaction` from `source` as `transact` does (block record, receipt, logs),
+	/// executing it with `evm_config` in place of `T::config()`. For a runtime that accepts
+	/// Ethereum transactions authorized another way: it must first check the transaction with
+	/// [`Self::validate_transaction_in_block_with_config`] and the same config.
+	pub fn apply_transaction_with_config(
+		source: H160,
+		transaction: Transaction,
+		evm_config: evm::Config,
+	) -> DispatchResultWithPostInfo {
+		assert!(
+			fp_consensus::find_pre_log(&frame_system::Pallet::<T>::digest()).is_err(),
+			"pre log already exists; block is invalid",
+		);
+		Self::apply_validated_transaction_with_config(source, transaction, Some(evm_config), None)
+			.map(|(post_info, _)| post_info)
+	}
+
+	fn apply_validated_transaction_with_config(
+		source: H160,
+		transaction: Transaction,
+		config: Option<evm::Config>,
+		maybe_force_create_address: Option<H160>,
+	) -> Result<(PostDispatchInfo, CallOrCreateInfo), DispatchErrorWithPostInfo> {
+		let (to, _, info) =
+			Self::execute(source, &transaction, config, maybe_force_create_address)?;
 
 		let transaction_hash = transaction.hash();
 		let transaction_index = Pending::<T>::count();
@@ -1001,6 +1044,15 @@ impl<T: Config> Pallet<T> {
 		origin: H160,
 		transaction: &Transaction,
 	) -> Result<(), TransactionValidityError> {
+		Self::validate_transaction_in_block_with_config(origin, transaction, T::config())
+	}
+
+	/// [`Self::validate_transaction_in_block`] with `evm_config` in place of `T::config()`.
+	pub fn validate_transaction_in_block_with_config(
+		origin: H160,
+		transaction: &Transaction,
+		evm_config: &evm::Config,
+	) -> Result<(), TransactionValidityError> {
 		let transaction_data: TransactionData = transaction.into();
 		let (weight_limit, proof_size_base_cost) = Self::transaction_weight(&transaction_data);
 		let (base_fee, _) = T::FeeCalculator::min_gas_price();
@@ -1027,7 +1079,7 @@ impl<T: Config> Pallet<T> {
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(
 			CheckEvmTransactionConfig {
-				evm_config: T::config(),
+				evm_config,
 				block_gas_limit: T::BlockGasLimit::get(),
 				transaction_gas_limit: T::TransactionGasLimit::get(),
 				base_fee,

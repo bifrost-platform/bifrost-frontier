@@ -66,6 +66,24 @@ pub use self::{execute::EstimateGasAdapter, filter::EthFilter};
 pub trait EthConfig<B: BlockT, C>: Send + Sync + 'static {
 	type EstimateGasAdapter: EstimateGasAdapter + Send + Sync;
 	type RuntimeStorageOverride: RuntimeStorageOverride<B, C>;
+
+	/// Turns `eth_sendRawTransaction` bytes into the extrinsic to submit and the transaction
+	/// hash to return, for a transaction type the runtime adds (one not authorized by an ECDSA
+	/// signature). `None` decodes the bytes as an Ethereum transaction, as usual.
+	fn convert_raw_transaction(
+		_client: &C,
+		_at: B::Hash,
+		_bytes: &[u8],
+	) -> Option<Result<(B::Extrinsic, H256), String>> {
+		None
+	}
+
+	/// Sender of a transaction not yet in a block whose signature is not ECDSA: the block
+	/// record of a transaction `convert_raw_transaction` accepted. `None` recovers the sender
+	/// from the ECDSA signature, as usual.
+	fn pending_sender(_transaction: &EthereumTransaction) -> Option<H160> {
+		None
+	}
 }
 
 impl<B: BlockT, C> EthConfig<B, C> for () {

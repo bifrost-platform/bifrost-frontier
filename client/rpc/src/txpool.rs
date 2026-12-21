@@ -35,20 +35,22 @@ use fc_rpc_core::{
 };
 use fp_rpc::EthereumRuntimeRPCApi;
 
-use crate::{internal_err, public_key};
+use crate::{internal_err, public_key, EthConfig};
 
 struct TxPoolTransactions {
 	ready: Vec<EthereumTransaction>,
 	future: Vec<EthereumTransaction>,
 }
 
-pub struct TxPool<B, C, P: ?Sized> {
+/// `EC` names the sender of a transaction whose signature is not ECDSA (see
+/// [`EthConfig::pending_sender`]); set it with [`TxPool::replace_config`].
+pub struct TxPool<B, C, P: ?Sized, EC = ()> {
 	client: Arc<C>,
 	pool: Arc<P>,
-	_marker: PhantomData<B>,
+	_marker: PhantomData<(B, EC)>,
 }
 
-impl<B, C, P: TransactionPool + ?Sized> Clone for TxPool<B, C, P> {
+impl<B, C, P: TransactionPool + ?Sized, EC> Clone for TxPool<B, C, P, EC> {
 	fn clone(&self) -> Self {
 		Self {
 			client: self.client.clone(),
@@ -58,13 +60,14 @@ impl<B, C, P: TransactionPool + ?Sized> Clone for TxPool<B, C, P> {
 	}
 }
 
-impl<B, C, P: ?Sized> TxPool<B, C, P>
+impl<B, C, P: ?Sized, EC> TxPool<B, C, P, EC>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,
 	C::Api: EthereumRuntimeRPCApi<B>,
 	C: HeaderBackend<B> + 'static,
 	P: TransactionPool<Block = B, Hash = B::Hash> + 'static,
+	EC: EthConfig<B, C>,
 {
 	fn map_build<T>(&self) -> RpcResult<TxPoolResult<TransactionMap<T>>>
 	where
@@ -90,9 +93,12 @@ where
 				EthereumTransaction::EIP1559(t) => t.nonce,
 				EthereumTransaction::EIP7702(t) => t.nonce,
 			};
-			let from = match public_key(txn) {
-				Ok(pk) => H160::from(H256::from(keccak_256(&pk))),
-				Err(_) => H160::default(),
+			let from = match EC::pending_sender(txn) {
+				Some(sender) => sender,
+				None => match public_key(txn) {
+					Ok(pk) => H160::from(H256::from(keccak_256(&pk))),
+					Err(_) => H160::default(),
+				},
 			};
 			result
 				.entry(from)
@@ -143,13 +149,24 @@ impl<B, C, P: TransactionPool + ?Sized> TxPool<B, C, P> {
 	}
 }
 
-impl<B, C, P: ?Sized> TxPoolApiServer for TxPool<B, C, P>
+impl<B, C, P: TransactionPool + ?Sized, EC> TxPool<B, C, P, EC> {
+	pub fn replace_config<EC2>(self) -> TxPool<B, C, P, EC2> {
+		TxPool {
+			client: self.client,
+			pool: self.pool,
+			_marker: PhantomData,
+		}
+	}
+}
+
+impl<B, C, P: ?Sized, EC> TxPoolApiServer for TxPool<B, C, P, EC>
 where
 	B: BlockT,
 	C: ProvideRuntimeApi<B>,
 	C::Api: EthereumRuntimeRPCApi<B>,
 	C: HeaderBackend<B> + 'static,
 	P: TransactionPool<Block = B, Hash = B::Hash> + 'static,
+	EC: EthConfig<B, C>,
 {
 	fn content(&self) -> RpcResult<TxPoolResult<TransactionMap<Transaction>>> {
 		self.map_build::<Transaction>()
