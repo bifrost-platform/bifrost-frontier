@@ -101,6 +101,8 @@ pub struct Header {
 	pub difficulty: U256,
 	/// Nonce
 	pub nonce: Option<H64>,
+	/// Mix hash: zero here, as there is no proof of work. Ethereum clients expect the field.
+	pub mix_hash: H256,
 	/// Size in bytes
 	pub size: Option<U256>,
 }

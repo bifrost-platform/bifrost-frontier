@@ -83,4 +83,7 @@ pub struct Receipt {
 	/// This is included when the transaction paid gas fees using an ERC20 token.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub alternative_fee_payment: Option<FeePayment>,
+	/// Fields the node adds: see [`ExtraFields`](crate::types::ExtraFields).
+	#[serde(flatten)]
+	pub other: crate::types::ExtraFields,
 }

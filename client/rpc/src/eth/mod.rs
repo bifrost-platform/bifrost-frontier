@@ -40,7 +40,7 @@ use jsonrpsee::core::{async_trait, RpcResult};
 // Substrate
 use sc_client_api::backend::{Backend, StorageProvider};
 use sc_network_sync::SyncingService;
-use sc_transaction_pool_api::TransactionPool;
+use sc_transaction_pool_api::{InPoolTransaction, TransactionPool};
 use sp_api::{CallApiAt, ProvideRuntimeApi};
 use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
@@ -83,6 +83,68 @@ pub trait EthConfig<B: BlockT, C>: Send + Sync + 'static {
 	/// from the ECDSA signature, as usual.
 	fn pending_sender(_transaction: &EthereumTransaction) -> Option<H160> {
 		None
+	}
+
+	/// Fields to add to the RPC objects of `transactions`, in order: see [`ExtraFields`]. The
+	/// extrinsics that carry them are those of `carriers`. Returning fewer maps than
+	/// transactions, or none, adds nothing to the rest.
+	fn transaction_fields(
+		_client: &C,
+		_carriers: Carriers<'_, B>,
+		_transactions: &[EthereumTransaction],
+	) -> Vec<ExtraFields> {
+		Vec::new()
+	}
+
+	/// Fields to add to the receipt of `transaction`: see [`ExtraFields`].
+	fn receipt_fields(_transaction: &EthereumTransaction) -> ExtraFields {
+		ExtraFields::new()
+	}
+}
+
+/// Where the extrinsics that carry some Ethereum transactions are.
+pub enum Carriers<'a, B: BlockT> {
+	/// The body of this block.
+	Block(B::Hash),
+	/// The transaction pool, validated at this block. The function collects its extrinsics, so
+	/// that a hook that needs them for none of the transactions does not copy the pool.
+	Pool(B::Hash, &'a dyn Fn() -> Vec<B::Extrinsic>),
+}
+
+impl<B: BlockT> Clone for Carriers<'_, B> {
+	fn clone(&self) -> Self {
+		*self
+	}
+}
+
+impl<B: BlockT> Copy for Carriers<'_, B> {}
+
+impl<B, C, P, CT, BE, CIDP, EC> Eth<B, C, P, CT, BE, CIDP, EC>
+where
+	B: BlockT,
+	P: TransactionPool<Block = B> + ?Sized,
+{
+	/// The extrinsics in the transaction pool: the ready ones, then the future ones.
+	fn pool_extrinsics(&self) -> Vec<B::Extrinsic> {
+		self.pool
+			.ready()
+			.map(|in_pool_tx| in_pool_tx.data().as_ref().clone())
+			.chain(
+				self.pool
+					.futures()
+					.iter()
+					.map(|in_pool_tx| in_pool_tx.data().as_ref().clone()),
+			)
+			.collect()
+	}
+}
+
+/// Puts `fields` into the RPC objects of a block's transactions, if it lists them in full.
+fn set_block_fields(block: &mut RichBlock, fields: Vec<ExtraFields>) {
+	if let BlockTransactions::Full(transactions) = &mut block.inner.transactions {
+		for (transaction, other) in transactions.iter_mut().zip(fields) {
+			transaction.other = other;
+		}
 	}
 }
 
@@ -867,6 +929,7 @@ fn rich_block_build(
 				timestamp: U256::from(block.header.timestamp / 1000),
 				difficulty: block.header.difficulty,
 				nonce,
+				mix_hash: block.header.mix_hash,
 				size: Some(U256::from(rlp::encode(&block.header).len() as u32)),
 			},
 			total_difficulty,

@@ -16,6 +16,8 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::collections::BTreeMap;
+
 use ethereum::{AccessListItem, TransactionAction, TransactionV3 as EthereumTransaction};
 use ethereum_types::{Address, H160, H256, U256, U64};
 use serde::{ser::SerializeStruct, Serialize, Serializer};
@@ -94,7 +96,15 @@ pub struct Transaction {
 	pub r: U256,
 	/// The S field of the signature.
 	pub s: U256,
+	/// Fields the node adds: see [`ExtraFields`].
+	#[serde(flatten)]
+	pub other: ExtraFields,
 }
+
+/// Fields a node adds to the RPC object of a transaction or receipt, at its top level: for a
+/// transaction type its runtime adds, such as the signature that authorizes the transaction when
+/// it is not ECDSA. Their names must not be standard ones.
+pub type ExtraFields = BTreeMap<String, serde_json::Value>;
 
 impl BuildFrom for Transaction {
 	fn build_from(from: H160, transaction: &EthereumTransaction) -> Self {
@@ -126,6 +136,7 @@ impl BuildFrom for Transaction {
 				v: Some(U256::from(t.signature.v())),
 				r: U256::from_big_endian(t.signature.r().as_bytes()),
 				s: U256::from_big_endian(t.signature.s().as_bytes()),
+				other: ExtraFields::new(),
 			},
 			EthereumTransaction::EIP2930(t) => Self {
 				transaction_type: U256::from(1),
@@ -153,6 +164,7 @@ impl BuildFrom for Transaction {
 				v: Some(U256::from(t.signature.odd_y_parity() as u8)),
 				r: U256::from_big_endian(t.signature.r().as_bytes()),
 				s: U256::from_big_endian(t.signature.s().as_bytes()),
+				other: ExtraFields::new(),
 			},
 			EthereumTransaction::EIP1559(t) => Self {
 				transaction_type: U256::from(2),
@@ -181,6 +193,7 @@ impl BuildFrom for Transaction {
 				v: Some(U256::from(t.signature.odd_y_parity() as u8)),
 				r: U256::from_big_endian(t.signature.r().as_bytes()),
 				s: U256::from_big_endian(t.signature.s().as_bytes()),
+				other: ExtraFields::new(),
 			},
 			EthereumTransaction::EIP7702(t) => Self {
 				transaction_type: U256::from(4),
@@ -220,6 +233,7 @@ impl BuildFrom for Transaction {
 				v: Some(U256::from(t.signature.odd_y_parity() as u8)),
 				r: U256::from_big_endian(t.signature.r().as_bytes()),
 				s: U256::from_big_endian(t.signature.s().as_bytes()),
+				other: ExtraFields::new(),
 			},
 		}
 	}
@@ -314,4 +328,21 @@ pub struct RichRawTransaction {
 	/// Transaction details
 	#[serde(rename = "tx")]
 	pub transaction: Transaction,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn extra_fields_go_at_the_top_level() {
+		let mut transaction = Transaction::default();
+		let plain = serde_json::to_value(&transaction).unwrap();
+		transaction.other.insert("pqType".into(), "0x50".into());
+
+		let mut extended = serde_json::to_value(&transaction).unwrap();
+		assert_eq!(extended["pqType"], "0x50");
+		extended.as_object_mut().unwrap().remove("pqType");
+		assert_eq!(extended, plain);
+	}
 }

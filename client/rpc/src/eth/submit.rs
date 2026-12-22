@@ -33,7 +33,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::{ConvertTransaction, ConvertTransactionRuntimeApi, EthereumRuntimeRPCApi};
 
 use crate::{
-	eth::{format, Eth, EthConfig},
+	eth::{format, Carriers, Eth, EthConfig},
 	internal_err, public_key,
 };
 
@@ -258,9 +258,17 @@ where
 			legacy.into_iter().map(|tx| tx.into()).collect()
 		};
 
+		let pool = || self.pool_extrinsics();
+		let mut fields = EC::transaction_fields(
+			&self.client,
+			Carriers::Pool(best_block, &pool),
+			&ethereum_txs,
+		)
+		.into_iter();
 		let transactions = ethereum_txs
 			.into_iter()
 			.filter_map(|tx| {
+				let other = fields.next().unwrap_or_default();
 				let pubkey = match EC::pending_sender(&tx) {
 					Some(sender) => sender,
 					None => match public_key(&tx) {
@@ -272,7 +280,9 @@ where
 					},
 				};
 
-				Some(Transaction::build_from(pubkey, &tx))
+				let mut transaction = Transaction::build_from(pubkey, &tx);
+				transaction.other = other;
+				Some(transaction)
 			})
 			.collect();
 

@@ -33,7 +33,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::EthereumRuntimeRPCApi;
 
 use crate::{
-	eth::{transaction_build, BlockInfo, Eth, EthConfig},
+	eth::{transaction_build, BlockInfo, Carriers, Eth, EthConfig},
 	frontier_backend_client, internal_err,
 };
 
@@ -67,6 +67,17 @@ where
 				token_price: info.token_price,
 				native_price: info.native_price,
 			})
+	}
+
+	/// `EC::transaction_fields` for one transaction.
+	fn transaction_fields(
+		&self,
+		carriers: Carriers<'_, B>,
+		transaction: &EthereumTransaction,
+	) -> ExtraFields {
+		EC::transaction_fields(&self.client, carriers, std::slice::from_ref(transaction))
+			.pop()
+			.unwrap_or_default()
 	}
 
 	pub async fn transaction_by_hash(&self, hash: H256) -> RpcResult<Option<Transaction>> {
@@ -119,7 +130,8 @@ where
 					})?
 				} else {
 					#[allow(deprecated)]
-					let legacy = api.extrinsic_filter_before_version_2(best_block, xts)
+					let legacy = api
+						.extrinsic_filter_before_version_2(best_block, xts)
 						.map_err(|err| {
 							internal_err(format!("fetch runtime extrinsic filter failed: {err:?}"))
 						})?;
@@ -133,6 +145,10 @@ where
 						if let Some(sender) = EC::pending_sender(&txn) {
 							transaction.from = sender;
 						}
+						transaction.other = self.transaction_fields(
+							Carriers::Pool(best_block, &|| self.pool_extrinsics()),
+							&txn,
+						);
 						return Ok(Some(transaction));
 					}
 				}
@@ -144,16 +160,24 @@ where
 		let BlockInfo {
 			block,
 			statuses,
+			substrate_hash,
 			base_fee,
 			..
 		} = self.block_info_by_eth_block_hash(eth_block_hash).await?;
 		match (block, statuses) {
-			(Some(block), Some(statuses)) => Ok(Some(transaction_build(
-				&block.transactions[index],
-				Some(&block),
-				Some(&statuses[index]),
-				Some(base_fee),
-			))),
+			(Some(block), Some(statuses)) => {
+				let mut transaction = transaction_build(
+					&block.transactions[index],
+					Some(&block),
+					Some(&statuses[index]),
+					Some(base_fee),
+				);
+				transaction.other = self.transaction_fields(
+					Carriers::Block(substrate_hash),
+					&block.transactions[index],
+				);
+				Ok(Some(transaction))
+			}
 			_ => Ok(None),
 		}
 	}
@@ -167,6 +191,7 @@ where
 		let BlockInfo {
 			block,
 			statuses,
+			substrate_hash,
 			base_fee,
 			..
 		} = self.block_info_by_eth_block_hash(hash).await?;
@@ -176,12 +201,11 @@ where
 				if let (Some(transaction), Some(status)) =
 					(block.transactions.get(index), statuses.get(index))
 				{
-					Ok(Some(transaction_build(
-						transaction,
-						Some(&block),
-						Some(status),
-						Some(base_fee),
-					)))
+					let mut built =
+						transaction_build(transaction, Some(&block), Some(status), Some(base_fee));
+					built.other =
+						self.transaction_fields(Carriers::Block(substrate_hash), transaction);
+					Ok(Some(built))
 				} else {
 					Err(internal_err(format!("{index:?} is out of bounds")))
 				}
@@ -199,6 +223,7 @@ where
 		let BlockInfo {
 			block,
 			statuses,
+			substrate_hash,
 			base_fee,
 			..
 		} = self.block_info_by_number(number).await?;
@@ -208,12 +233,11 @@ where
 				if let (Some(transaction), Some(status)) =
 					(block.transactions.get(index), statuses.get(index))
 				{
-					Ok(Some(transaction_build(
-						transaction,
-						Some(&block),
-						Some(status),
-						Some(base_fee),
-					)))
+					let mut built =
+						transaction_build(transaction, Some(&block), Some(status), Some(base_fee));
+					built.other =
+						self.transaction_fields(Carriers::Block(substrate_hash), transaction);
+					Ok(Some(built))
 				} else {
 					Err(internal_err(format!("{index:?} is out of bounds")))
 				}
@@ -413,6 +437,7 @@ where
 						ethereum::ReceiptV4::EIP7702(_) => U256::from(4),
 					},
 					alternative_fee_payment,
+					other: EC::receipt_fields(&block.transactions[index]),
 				}))
 			}
 			_ => Ok(None),

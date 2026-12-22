@@ -30,7 +30,7 @@ use fc_rpc_core::types::*;
 use fp_rpc::{EthereumRuntimeRPCApi, TransactionStatus};
 
 use crate::{
-	eth::{rich_block_build, BlockInfo, Eth, EthConfig},
+	eth::{rich_block_build, set_block_fields, BlockInfo, Carriers, Eth, EthConfig},
 	internal_err,
 };
 
@@ -82,11 +82,13 @@ where
 			..
 		} = self.block_info_by_eth_block_hash(hash).await?;
 
+		let fields = self.block_fields(block.as_ref(), full, Carriers::Block(substrate_hash));
 		let mut rich_block =
 			match rich_block_or_none(block, statuses, Some(hash), full, base_fee, false) {
 				Some(rich_block) => rich_block,
 				None => return Ok(None),
 			};
+		set_block_fields(&mut rich_block, fields);
 
 		let substrate_hash = H256::from_slice(substrate_hash.as_ref());
 		if let Some(parent_hash) = self
@@ -122,11 +124,13 @@ where
 		let block_hash = block
 			.as_ref()
 			.map(|block| H256::from(keccak_256(&rlp::encode(&block.header))));
+		let fields = self.block_fields(block.as_ref(), full, Carriers::Block(substrate_hash));
 		let mut rich_block =
 			match rich_block_or_none(block, statuses, block_hash, full, base_fee, false) {
 				Some(rich_block) => rich_block,
 				None => return Ok(None),
 			};
+		set_block_fields(&mut rich_block, fields);
 
 		let substrate_hash = H256::from_slice(substrate_hash.as_ref());
 		if let Some(parent_hash) = self
@@ -170,15 +174,37 @@ where
 		let base_fee = api.gas_price(best_hash).ok();
 
 		match (block, statuses) {
-			(Some(block), Some(statuses)) => Ok(Some(rich_block_build(
-				block,
-				statuses.into_iter().map(Option::Some).collect(),
-				None,
-				full,
-				base_fee,
-				true,
-			))),
+			(Some(block), Some(statuses)) => {
+				let pool = || self.pool_extrinsics();
+				let fields =
+					self.block_fields(Some(&block), full, Carriers::Pool(best_hash, &pool));
+				let mut rich_block = rich_block_build(
+					block,
+					statuses.into_iter().map(Option::Some).collect(),
+					None,
+					full,
+					base_fee,
+					true,
+				);
+				set_block_fields(&mut rich_block, fields);
+				Ok(Some(rich_block))
+			}
 			_ => Ok(None),
+		}
+	}
+
+	/// `EC::transaction_fields` for the transactions of `block`, if it lists them in full.
+	fn block_fields(
+		&self,
+		block: Option<&ethereum::BlockV3>,
+		full: bool,
+		carriers: Carriers<'_, B>,
+	) -> Vec<ExtraFields> {
+		match block {
+			Some(block) if full => {
+				EC::transaction_fields(&self.client, carriers, &block.transactions)
+			}
+			_ => Vec::new(),
 		}
 	}
 

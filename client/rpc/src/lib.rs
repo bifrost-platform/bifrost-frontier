@@ -42,7 +42,7 @@ pub use self::txpool::TxPool;
 pub use self::{
 	cache::{EthBlockDataCacheTask, EthTask},
 	debug::Debug,
-	eth::{format, pending, EstimateGasAdapter, Eth, EthConfig, EthFilter},
+	eth::{format, pending, Carriers, EstimateGasAdapter, Eth, EthConfig, EthFilter},
 	eth_pubsub::{EthPubSub, EthereumSubIdProvider},
 	logs_journal::{LogsJournal, LogsJournalConfig, LogsJournalEntry, LogsJournalError},
 	net::Net,
