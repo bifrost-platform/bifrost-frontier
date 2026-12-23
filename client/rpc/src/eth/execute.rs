@@ -16,11 +16,18 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{
+	cell::RefCell,
+	collections::{btree_map::Entry, BTreeMap},
+	sync::Arc,
+};
 
 use ethereum_types::{H160, H256, U256};
 use evm::{ExitError, ExitReason};
-use jsonrpsee::{core::RpcResult, types::error::CALL_EXECUTION_FAILED_CODE};
+use jsonrpsee::{
+	core::RpcResult,
+	types::error::{CALL_EXECUTION_FAILED_CODE, INVALID_PARAMS_CODE},
+};
 use scale_codec::{Decode, Encode};
 // Substrate
 use sc_client_api::backend::{Backend, StorageProvider};
@@ -40,10 +47,12 @@ use sp_state_machine::OverlayedChanges;
 use fc_rpc_core::types::*;
 use fp_evm::{ExecutionInfo, ExecutionInfoV2, StateOverride};
 use fp_rpc::{EthereumRuntimeRPCApi, RuntimeStorageOverride};
-use fp_storage::constants::{EVM_ACCOUNT_CODES, EVM_ACCOUNT_STORAGES, PALLET_EVM};
+use fp_storage::constants::{
+	EVM_ACCOUNT_CODES, EVM_ACCOUNT_CODES_METADATA, EVM_ACCOUNT_STORAGES, PALLET_EVM,
+};
 
 use crate::{
-	eth::{Eth, EthConfig},
+	eth::{Eth, EthConfig, RequestAuthorization},
 	frontier_backend_client, internal_err,
 };
 
@@ -94,10 +103,12 @@ where
 			nonce,
 			access_list,
 			authorization_list,
+			other,
 			..
 		} = request;
 
 		validate_state_overrides(&state_overrides)?;
+		let authorizations = request_authorizations::<B, C, EC>(&other)?;
 
 		let (gas_price, max_fee_per_gas, max_priority_fee_per_gas) = {
 			let details = fee_details(gas_price, max_fee_per_gas, max_priority_fee_per_gas)?;
@@ -143,6 +154,15 @@ where
 		} else {
 			return Err(internal_err("failed to retrieve Runtime Api version"));
 		};
+		check_authorizations(&authorizations, to, api_version)?;
+		let state_overrides = with_delegations(
+			&*api,
+			substrate_hash,
+			from,
+			&authorizations,
+			state_overrides,
+			EC::RuntimeStorageOverride::is_enabled(),
+		)?;
 
 		let block = if api_version > 1 {
 			api.current_block(substrate_hash)
@@ -181,6 +201,29 @@ where
 		};
 
 		let data = data.into_bytes().map(|d| d.into_vec()).unwrap_or_default();
+		// Without a gas limit, a fee cap would have the runtime ask the sender for the fee of
+		// the whole allowance: cap the gas by what it can pay, as eth_estimateGas does.
+		let gas_limit = match (gas, from, max_fee_per_gas) {
+			(None, Some(from), Some(fee_cap)) => {
+				let balance = state_overrides
+					.as_ref()
+					.and_then(|overrides| overrides.get(&from))
+					.and_then(|state| state.balance);
+				gas_allowance(
+					&*api,
+					substrate_hash,
+					from,
+					to,
+					&data,
+					gas_limit,
+					fee_cap,
+					value.unwrap_or_default(),
+					balance,
+				)?
+				.map_or(gas_limit, |allowance| gas_limit.min(allowance))
+			}
+			_ => gas_limit,
+		};
 		match to {
 			Some(to) => {
 				if api_version == 1 {
@@ -245,6 +288,7 @@ where
 					let overlayed_changes = self.create_overrides_overlay(
 						substrate_hash,
 						api_version,
+						api_version >= 7,
 						state_overrides,
 					)?;
 
@@ -333,6 +377,7 @@ where
 					let overlayed_changes = self.create_overrides_overlay(
 						substrate_hash,
 						api_version,
+						api_version >= 7,
 						state_overrides,
 					)?;
 
@@ -398,6 +443,7 @@ where
 					let overlayed_changes = self.create_overrides_overlay(
 						substrate_hash,
 						api_version,
+						api_version >= 7,
 						state_overrides,
 					)?;
 
@@ -440,6 +486,99 @@ where
 				} else {
 					Err(internal_err("failed to retrieve Runtime Api version"))
 				}
+			}
+			// The runtime API creates on the chain's state: run it on an overlay with the
+			// overrides instead, and read the new code from that overlay.
+			None if state_overrides
+				.as_ref()
+				.is_some_and(|overrides| !overrides.is_empty()) =>
+			{
+				if !(6..=7).contains(&api_version) {
+					return Err(internal_err(format!(
+						"state overrides in a contract creation need EthereumRuntimeRPCApi v6 or v7, not v{api_version}"
+					)));
+				}
+				let access_list = access_list
+					.unwrap_or_default()
+					.into_iter()
+					.map(|item| (item.address, item.storage_keys))
+					.collect::<Vec<(sp_core::H160, Vec<H256>)>>();
+				let encoded_params = Encode::encode(&(
+					&from.unwrap_or_default(),
+					&data,
+					&value.unwrap_or_default(),
+					&gas_limit,
+					&max_fee_per_gas,
+					&max_priority_fee_per_gas,
+					&nonce,
+					&false,
+					&Some(access_list),
+					&authorization_list,
+				));
+				// The creation API takes no `state` override: the overlay carries it.
+				let overlayed_changes = RefCell::new(self.create_overrides_overlay(
+					substrate_hash,
+					api_version,
+					false,
+					state_overrides,
+				)?);
+
+				// Enable proof size recording
+				let recorder: sp_trie::recorder::Recorder<HashingFor<B>> = Default::default();
+				let ext = sp_trie::proof_size_extension::ProofSizeExt::new(recorder.clone());
+				let mut exts = Extensions::new();
+				exts.register(ext);
+
+				let info = self
+					.client
+					.call_api_at(CallApiAtParams {
+						at: substrate_hash,
+						function: "EthereumRuntimeRPCApi_create",
+						arguments: encoded_params,
+						overlayed_changes: &overlayed_changes,
+						call_context: CallContext::Offchain,
+						recorder: &Some(recorder),
+						extensions: &RefCell::new(exts),
+					})
+					.and_then(|r| {
+						Result::map_err(
+							<Result<ExecutionInfoV2<H160>, DispatchError> as Decode>::decode(
+								&mut &r[..],
+							),
+							|error| sp_api::ApiError::FailedToDecodeReturnValue {
+								function: "EthereumRuntimeRPCApi_create",
+								error,
+								raw: r,
+							},
+						)
+					})
+					.map_err(|err| internal_err(format!("runtime error: {err}")))?
+					.map_err(|err| internal_err(format!("execution fatal: {err:?}")))?;
+
+				error_on_execution_failure(&info.exit_reason, &[])?;
+
+				let code = self
+					.client
+					.call_api_at(CallApiAtParams {
+						at: substrate_hash,
+						function: "EthereumRuntimeRPCApi_account_code_at",
+						arguments: info.value.encode(),
+						overlayed_changes: &overlayed_changes,
+						call_context: CallContext::Offchain,
+						recorder: &None,
+						extensions: &RefCell::new(Extensions::new()),
+					})
+					.and_then(|r| {
+						Result::map_err(<Vec<u8> as Decode>::decode(&mut &r[..]), |error| {
+							sp_api::ApiError::FailedToDecodeReturnValue {
+								function: "EthereumRuntimeRPCApi_account_code_at",
+								error,
+								raw: r,
+							}
+						})
+					})
+					.map_err(|err| internal_err(format!("runtime error: {err}")))?;
+				Ok(Bytes(code))
 			}
 			None => {
 				if api_version == 1 {
@@ -590,7 +729,9 @@ where
 		&self,
 		request: TransactionRequest,
 		number_or_hash: Option<BlockNumberOrHash>,
+		state_overrides: Option<BTreeMap<H160, CallStateOverride>>,
 	) -> RpcResult<U256> {
+		validate_state_overrides(&state_overrides)?;
 		let client = Arc::clone(&self.client);
 		let block_data_cache = Arc::clone(&self.block_data_cache);
 
@@ -622,17 +763,46 @@ where
 
 		// Adapt request for gas estimation.
 		let request = EC::EstimateGasAdapter::adapt_request(request);
+		let authorizations = request_authorizations::<B, C, EC>(&request.other)?;
+		let overridden = |who: H160| {
+			state_overrides
+				.as_ref()
+				.and_then(|overrides| overrides.get(&who))
+		};
 
-		// For simple transfer to simple account, return MIN_GAS_PER_TX directly
+		// Before the transfer shortcut, so that it refuses invalid fee fields too.
+		let (gas_price, max_fee_per_gas, max_priority_fee_per_gas, fee_cap) = {
+			let details = fee_details(
+				request.gas_price,
+				request.max_fee_per_gas,
+				request.max_priority_fee_per_gas,
+			)?;
+			(
+				details.gas_price,
+				details.max_fee_per_gas,
+				details.max_priority_fee_per_gas,
+				details.fee_cap,
+			)
+		};
+
+		// For simple transfer to simple account, return MIN_GAS_PER_TX directly. Not when the
+		// transfer carries authorizations: one can give the recipient code.
 		let is_simple_transfer = match &request.data() {
 			None => true,
 			Some(vec) => vec.0.is_empty(),
-		};
+		} && request
+			.authorization_list
+			.as_ref()
+			.is_none_or(Vec::is_empty)
+			&& authorizations.is_empty();
 		if is_simple_transfer {
 			if let Some(to) = request.to {
-				let to_code = api
-					.account_code_at(substrate_hash, to)
-					.map_err(|err| internal_err(format!("runtime error: {err}")))?;
+				let to_code = match overridden(to).and_then(|state| state.code.clone()) {
+					Some(code) => code.into_vec(),
+					None => api
+						.account_code_at(substrate_hash, to)
+						.map_err(|err| internal_err(format!("runtime error: {err}")))?,
+				};
 				if to_code.is_empty() {
 					return Ok(MIN_GAS_PER_TX);
 				}
@@ -668,59 +838,75 @@ where
 			},
 		};
 
-		let (gas_price, max_fee_per_gas, max_priority_fee_per_gas, fee_cap) = {
-			let details = fee_details(
-				request.gas_price,
-				request.max_fee_per_gas,
-				request.max_priority_fee_per_gas,
-			)?;
-			(
-				details.gas_price,
-				details.max_fee_per_gas,
-				details.max_priority_fee_per_gas,
-				details.fee_cap,
-			)
-		};
-
 		// Recap the highest gas allowance with account's balance.
-		// Skip this check for zero-balance-callable transactions (e.g., ERC20 fee users).
 		if let Some(from) = request.from {
-			if fee_cap > U256::zero() {
-				// Check if this call can be made with zero native balance
-				// (e.g., ERC20 fee users or feeless protocol calls)
-				let target = request.to;
-				let input = request.data().map(|d| d.0.clone()).unwrap_or_default();
-				let is_zero_balance_callable = api
-					.is_zero_balance_callable(substrate_hash, from, target, input, highest, fee_cap)
-					.unwrap_or(false);
-
-				if !is_zero_balance_callable {
-					let balance = api
-						.account_basic(substrate_hash, from)
-						.map_err(|err| internal_err(format!("runtime error: {err}")))?
-						.balance;
-					let mut available = balance;
-					if let Some(value) = request.value {
-						if value > available {
-							return Err(internal_err("insufficient funds for transfer"));
-						}
-						available -= value;
-					}
-					let allowance = available / fee_cap;
-					if highest > allowance {
-						log::warn!(
-								"Gas estimation capped by limited funds original {} balance {} sent {} feecap {} fundable {}",
-								highest,
-								balance,
-								request.value.unwrap_or_default(),
-								fee_cap,
-								allowance
-							);
-						highest = allowance;
-					}
-				}
+			let input = request.data().map(|d| d.0.clone()).unwrap_or_default();
+			let allowance = gas_allowance(
+				&*api,
+				substrate_hash,
+				from,
+				request.to,
+				&input,
+				highest,
+				fee_cap,
+				request.value.unwrap_or_default(),
+				overridden(from).and_then(|state| state.balance),
+			)?;
+			if let Some(allowance) = allowance.filter(|allowance| highest > *allowance) {
+				log::warn!(
+					"Gas estimation capped by limited funds original {} sent {} feecap {} fundable {}",
+					highest,
+					request.value.unwrap_or_default(),
+					fee_cap,
+					allowance
+				);
+				highest = allowance;
 			}
 		}
+
+		let api_version = if let Ok(Some(api_version)) =
+			client
+				.runtime_api()
+				.api_version::<dyn EthereumRuntimeRPCApi<B>>(substrate_hash)
+		{
+			api_version
+		} else {
+			return Err(internal_err("failed to retrieve Runtime Api version"));
+		};
+		check_authorizations(&authorizations, request.to, api_version)?;
+
+		// The overrides, with the code the request's authorizations give their authorities.
+		let overrides = with_delegations(
+			&*api,
+			substrate_hash,
+			request.from,
+			&authorizations,
+			state_overrides,
+			EC::RuntimeStorageOverride::is_enabled(),
+		)?;
+		if overrides
+			.as_ref()
+			.is_some_and(|overrides| !overrides.is_empty())
+			&& api_version < 5
+		{
+			return Err(internal_err(
+				"state overrides need EthereumRuntimeRPCApi v5",
+			));
+		}
+		// A call (runtime API v7) takes a full `state` override itself; a creation does not.
+		let state_in_runtime = api_version >= 7 && request.to.is_some();
+		let state_payload = if state_in_runtime {
+			build_state_override_payload(&overrides)
+		} else {
+			None
+		};
+		// Built once: each run of the binary search starts from a copy.
+		let overlay = self.create_overrides_overlay(
+			substrate_hash,
+			api_version,
+			state_in_runtime,
+			overrides,
+		)?;
 
 		struct ExecutableResult {
 			data: Vec<u8>,
@@ -855,7 +1041,7 @@ where
 								at: substrate_hash,
 								function: "EthereumRuntimeRPCApi_call",
 								arguments: encoded_params,
-								overlayed_changes: &RefCell::new(Default::default()),
+								overlayed_changes: &RefCell::new(overlay.clone()),
 								call_context: CallContext::Offchain,
 								recorder: &Some(recorder),
 								extensions: &RefCell::new(exts),
@@ -912,7 +1098,7 @@ where
 								at: substrate_hash,
 								function: "EthereumRuntimeRPCApi_call",
 								arguments: encoded_params,
-								overlayed_changes: &RefCell::new(Default::default()),
+								overlayed_changes: &RefCell::new(overlay.clone()),
 								call_context: CallContext::Offchain,
 								recorder: &Some(recorder),
 								extensions: &RefCell::new(exts),
@@ -954,7 +1140,7 @@ where
 								&estimate_mode,
 								&Some(access_list),
 								&authorization_list,
-								&None::<StateOverride>
+								&state_payload
 							));
 
 							let recorder: sp_trie::recorder::Recorder<HashingFor<B>> = Default::default();
@@ -966,7 +1152,7 @@ where
 								at: substrate_hash,
 								function: "EthereumRuntimeRPCApi_call",
 								arguments: encoded_params,
-								overlayed_changes: &RefCell::new(Default::default()),
+								overlayed_changes: &RefCell::new(overlay.clone()),
 								call_context: CallContext::Offchain,
 								recorder: &Some(recorder),
 								extensions: &RefCell::new(exts),
@@ -1084,7 +1270,7 @@ where
 								at: substrate_hash,
 								function: "EthereumRuntimeRPCApi_create",
 								arguments: encoded_params,
-								overlayed_changes: &RefCell::new(Default::default()),
+								overlayed_changes: &RefCell::new(overlay.clone()),
 								call_context: CallContext::Offchain,
 								recorder: &Some(recorder),
 								extensions: &RefCell::new(exts),
@@ -1140,7 +1326,7 @@ where
 								at: substrate_hash,
 								function: "EthereumRuntimeRPCApi_create",
 								arguments: encoded_params,
-								overlayed_changes: &RefCell::new(Default::default()),
+								overlayed_changes: &RefCell::new(overlay.clone()),
 								call_context: CallContext::Offchain,
 								recorder: &Some(recorder),
 								extensions: &RefCell::new(exts),
@@ -1174,15 +1360,6 @@ where
 					used_gas,
 				})
 			};
-		let api_version = if let Ok(Some(api_version)) =
-			client
-				.runtime_api()
-				.api_version::<dyn EthereumRuntimeRPCApi<B>>(substrate_hash)
-		{
-			api_version
-		} else {
-			return Err(internal_err("failed to retrieve Runtime Api version"));
-		};
 
 		// Verify that the transaction succeed with the highest capacity
 		let cap = highest;
@@ -1295,13 +1472,15 @@ where
 
 	/// Given an address mapped `CallStateOverride`, creates `OverlayedChanges` to be used for
 	/// `CallApiAt` eth_call.
+	/// `state_in_runtime`: the runtime call takes full `state` overrides itself (see
+	/// `build_state_override_payload`), so the overlay leaves them out.
 	fn create_overrides_overlay(
 		&self,
 		block_hash: B::Hash,
 		api_version: u32,
+		state_in_runtime: bool,
 		state_overrides: Option<BTreeMap<H160, CallStateOverride>>,
 	) -> RpcResult<OverlayedChanges<HashingFor<B>>> {
-		let use_runtime_full_storage = api_version >= 7;
 		let mut overlayed_changes = OverlayedChanges::default();
 		// Shared across all overridden accounts so one request can't multiply the bound.
 		let mut clear_budget = self.state_override_max_storage_keys;
@@ -1331,6 +1510,16 @@ where
 					key.extend(address.as_bytes());
 					let encoded_code = code.clone().into_vec().encode();
 					overlayed_changes.set_storage(key.clone(), Some(encoded_code));
+
+					// The size and hash of the code it replaces would stay: the runtime then
+					// derives them from the new code.
+					let mut metadata_key =
+						[twox_128(PALLET_EVM), twox_128(EVM_ACCOUNT_CODES_METADATA)]
+							.concat()
+							.to_vec();
+					metadata_key.extend(blake2_128(address.as_bytes()));
+					metadata_key.extend(address.as_bytes());
+					overlayed_changes.set_storage(metadata_key, None);
 				}
 
 				let mut account_storage_key =
@@ -1342,13 +1531,14 @@ where
 
 				// `state` and `stateDiff` are mutually exclusive (validated upstream).
 				//
-				// For runtime API v7+, a `state` override is applied inside the runtime via
-				// the `state_override` parameter (see `build_state_override_payload`) and must
-				// NOT be mirrored into the overlay here. For older runtimes we fall back to
-				// the legacy behavior, which enumerates every existing slot and clears it
-				// before writing the provided values — costly for large contracts.
+				// When the runtime call takes it (`state_in_runtime`: a v7+ call), a `state`
+				// override is applied inside the runtime via the `state_override` parameter
+				// (see `build_state_override_payload`) and must NOT be mirrored into the overlay
+				// here. Otherwise we fall back to the legacy behavior, which enumerates every
+				// existing slot and clears it before writing the provided values — costly for
+				// large contracts.
 				if let Some(state) = &state_override.state {
-					if !use_runtime_full_storage {
+					if !state_in_runtime {
 						if let Ok(all_keys) = self.client.storage_keys(
 							block_hash,
 							Some(&sp_storage::StorageKey(account_storage_key.clone())),
@@ -1391,6 +1581,159 @@ where
 
 		Ok(overlayed_changes)
 	}
+}
+
+/// The gas `from` can pay for at `fee_cap` once it sent `value`, its balance `balance` if
+/// overridden: `None` when the runtime charges it nothing (a zero fee cap, or a call it lets
+/// through without native balance, e.g. from an ERC20 fee user). Refuses a value over the balance.
+fn gas_allowance<B: BlockT, A: EthereumRuntimeRPCApi<B>>(
+	api: &A,
+	at: B::Hash,
+	from: H160,
+	to: Option<H160>,
+	input: &[u8],
+	gas_limit: U256,
+	fee_cap: U256,
+	value: U256,
+	balance: Option<U256>,
+) -> RpcResult<Option<U256>> {
+	if fee_cap.is_zero()
+		|| api
+			.is_zero_balance_callable(at, from, to, input.to_vec(), gas_limit, fee_cap)
+			.unwrap_or(false)
+	{
+		return Ok(None);
+	}
+	let balance = match balance {
+		Some(balance) => balance,
+		None => {
+			api.account_basic(at, from)
+				.map_err(|err| internal_err(format!("runtime error: {err}")))?
+				.balance
+		}
+	};
+	let available = balance
+		.checked_sub(value)
+		.ok_or_else(|| internal_err("insufficient funds for transfer"))?;
+	Ok(Some(available / fee_cap))
+}
+
+/// The authorizations that `EthConfig::request_authorizations` finds in a request's extra fields.
+fn request_authorizations<B: BlockT, C, EC: EthConfig<B, C>>(
+	fields: &ExtraFields,
+) -> RpcResult<Vec<RequestAuthorization>> {
+	EC::request_authorizations(fields).map_err(|err| crate::err(INVALID_PARAMS_CODE, err, None))
+}
+
+/// Refuses a request's authorizations where they cannot apply: in a contract creation, as a
+/// transaction refuses them, or on a runtime without EIP-7702.
+fn check_authorizations(
+	authorizations: &[RequestAuthorization],
+	to: Option<H160>,
+	api_version: u32,
+) -> RpcResult<()> {
+	if authorizations.is_empty() {
+		return Ok(());
+	}
+	if to.is_none() {
+		return Err(crate::err(
+			INVALID_PARAMS_CODE,
+			"authorizations need a call, not a contract creation",
+			None,
+		));
+	}
+	if api_version < 6 {
+		return Err(internal_err("authorizations need EthereumRuntimeRPCApi v6"));
+	}
+	Ok(())
+}
+
+/// `overrides` plus the code that `authorizations` give their authorities in a request from
+/// `from` (see [`delegated_codes`]), and with `nonces` the nonces they raise. The overrides come
+/// first, so an authorization sees the nonce and code they set.
+fn with_delegations<B: BlockT, A: EthereumRuntimeRPCApi<B>>(
+	api: &A,
+	at: B::Hash,
+	from: Option<H160>,
+	authorizations: &[RequestAuthorization],
+	mut overrides: Option<BTreeMap<H160, CallStateOverride>>,
+	nonces: bool,
+) -> RpcResult<Option<BTreeMap<H160, CallStateOverride>>> {
+	if authorizations.is_empty() {
+		return Ok(overrides);
+	}
+	let runtime_err = |err| internal_err(format!("runtime error: {err}"));
+	let chain_id = api.chain_id(at).map_err(runtime_err)?;
+	let from = from.unwrap_or_default();
+	let delegated = delegated_codes(chain_id, from, authorizations, |who| {
+		let overridden = overrides.as_ref().and_then(|overrides| overrides.get(&who));
+		let nonce = match overridden.and_then(|state| state.nonce) {
+			Some(nonce) => nonce,
+			None => api.account_basic(at, who).map_err(runtime_err)?.nonce,
+		};
+		let code = match overridden.and_then(|state| state.code.clone()) {
+			Some(code) => code.into_vec(),
+			None => api.account_code_at(at, who).map_err(runtime_err)?,
+		};
+		Ok((nonce, code))
+	})?;
+	let overrides_map = overrides.get_or_insert_with(BTreeMap::new);
+	for (authority, (nonce, code)) in delegated {
+		let state = overrides_map.entry(authority).or_default();
+		state.code = Some(code.into());
+		if nonces {
+			// The runtime raises the sender's nonce itself, before the authorizations.
+			state.nonce = Some(if authority == from { nonce - 1 } else { nonce });
+		}
+	}
+	Ok(overrides)
+}
+
+/// What a delegated account's code starts with (EIP-7702); the delegate's address follows.
+const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+/// The nonce and code each authority ends with when a transaction from `from` applies
+/// `authorizations` in order, as EIP-7702 does once the sender's nonce went up. One applies if
+/// its chain id is 0 or `chain_id`, its nonce is the authority's, and the authority has no code
+/// but a delegation; each applied one raises the authority's nonce, and one to the zero address
+/// removes the delegation. `account` gives an account's nonce and code.
+fn delegated_codes(
+	chain_id: u64,
+	from: H160,
+	authorizations: &[RequestAuthorization],
+	mut account: impl FnMut(H160) -> RpcResult<(U256, Vec<u8>)>,
+) -> RpcResult<BTreeMap<H160, (U256, Vec<u8>)>> {
+	let mut accounts = BTreeMap::new();
+	let mut codes = BTreeMap::new();
+	for authorization in authorizations {
+		if (authorization.chain_id != 0 && authorization.chain_id != chain_id)
+			|| authorization.nonce >= U256::from(u64::MAX)
+		{
+			continue;
+		}
+		let (nonce, code) = match accounts.entry(authorization.authority) {
+			Entry::Occupied(entry) => entry.into_mut(),
+			Entry::Vacant(entry) => {
+				let (mut nonce, code) = account(authorization.authority)?;
+				if authorization.authority == from {
+					nonce += U256::one();
+				}
+				entry.insert((nonce, code))
+			}
+		};
+		let delegated = code.len() == 23 && code.starts_with(&DELEGATION_PREFIX);
+		if !(code.is_empty() || delegated) || *nonce != authorization.nonce {
+			continue;
+		}
+		*nonce += U256::one();
+		*code = if authorization.address.is_zero() {
+			Vec::new()
+		} else {
+			[&DELEGATION_PREFIX[..], authorization.address.as_bytes()].concat()
+		};
+		codes.insert(authorization.authority, (*nonce, code.clone()));
+	}
+	Ok(codes)
 }
 
 /// Validate caller-supplied state overrides.
@@ -1496,7 +1839,7 @@ fn fee_details(
 		request_max_fee_per_gas,
 		request_priority_fee_per_gas,
 	) {
-		(Some(_), Some(_), Some(_)) => Err(internal_err(
+		(Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(internal_err(
 			"both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",
 		)),
 		// Legacy or EIP-2930 transaction.
@@ -1520,6 +1863,13 @@ fn fee_details(
 				fee_cap: max_fee,
 			})
 		}
+		// EIP-1559 transaction without a tip
+		(None, Some(max_fee), None) => Ok(FeeDetails {
+			gas_price: None,
+			max_fee_per_gas: Some(max_fee),
+			max_priority_fee_per_gas: Some(U256::zero()),
+			fee_cap: max_fee,
+		}),
 		// Default to EIP-1559 transaction
 		_ => Ok(FeeDetails {
 			gas_price: None,
@@ -1725,6 +2075,142 @@ mod state_override_tests {
 		assert!(
 			slots.is_empty(),
 			"empty `state` must produce an empty slot vec (full-wipe marker)"
+		);
+	}
+
+	fn authorization(
+		chain_id: u64,
+		address: u8,
+		nonce: u64,
+		authority: u8,
+	) -> RequestAuthorization {
+		RequestAuthorization {
+			chain_id,
+			address: addr(address),
+			nonce: U256::from(nonce),
+			authority: addr(authority),
+		}
+	}
+
+	fn delegation(to: u8) -> Vec<u8> {
+		[&DELEGATION_PREFIX[..], addr(to).as_bytes()].concat()
+	}
+
+	/// The codes `authorizations` give, on chain 7, in a request from `from`, with accounts
+	/// `(address, nonce, code)`.
+	fn codes(
+		from: u8,
+		authorizations: &[RequestAuthorization],
+		accounts: &[(u8, u64, Vec<u8>)],
+	) -> BTreeMap<H160, Vec<u8>> {
+		delegated(from, authorizations, accounts)
+			.into_iter()
+			.map(|(authority, (_, code))| (authority, code))
+			.collect()
+	}
+
+	fn delegated(
+		from: u8,
+		authorizations: &[RequestAuthorization],
+		accounts: &[(u8, u64, Vec<u8>)],
+	) -> BTreeMap<H160, (U256, Vec<u8>)> {
+		delegated_codes(7, addr(from), authorizations, |who| {
+			Ok(accounts
+				.iter()
+				.find(|(address, ..)| addr(*address) == who)
+				.map(|(_, nonce, code)| (U256::from(*nonce), code.clone()))
+				.unwrap_or_default())
+		})
+		.unwrap()
+	}
+
+	#[test]
+	fn applied_authorizations_raise_the_nonce() {
+		let accounts = [(1, 5, vec![])];
+		let nonce = |from, authorizations: &[RequestAuthorization]| {
+			delegated(from, authorizations, &accounts)[&addr(1)].0
+		};
+		// One from another sender: 5 + 1. From the authority itself: its nonce went up first.
+		assert_eq!(nonce(4, &[authorization(7, 8, 5, 1)]), U256::from(6));
+		assert_eq!(nonce(1, &[authorization(7, 8, 6, 1)]), U256::from(7));
+		// Two in a row, the second at the nonce the first left.
+		assert_eq!(
+			nonce(4, &[authorization(7, 8, 5, 1), authorization(7, 9, 6, 1)]),
+			U256::from(7)
+		);
+	}
+
+	#[test]
+	fn delegated_codes_follow_eip_7702() {
+		let accounts = [
+			(1, 5, vec![]),
+			(2, 0, delegation(9)),
+			(3, 0, vec![0x60, 0x00]),
+		];
+		let delegated = |authority, to| BTreeMap::from([(addr(authority), delegation(to))]);
+
+		// Chain id 7 or 0, the authority's nonce; the sender's has gone up by one.
+		assert_eq!(
+			codes(1, &[authorization(7, 8, 6, 1)], &accounts),
+			delegated(1, 8)
+		);
+		assert_eq!(
+			codes(4, &[authorization(0, 8, 5, 1)], &accounts),
+			delegated(1, 8)
+		);
+		// Skipped: another chain, a stale nonce, the sender's nonce before it went up, an
+		// authority with code.
+		let skipped = [
+			authorization(8, 8, 5, 1),
+			authorization(7, 8, 4, 1),
+			authorization(7, 8, 0, 3),
+		];
+		assert!(codes(4, &skipped, &accounts).is_empty());
+		assert!(codes(1, &[authorization(7, 8, 5, 1)], &accounts).is_empty());
+		// A delegated authority redelegates or drops its delegation, its nonce going up each
+		// time.
+		assert_eq!(
+			codes(
+				4,
+				&[authorization(7, 8, 0, 2), authorization(7, 0, 1, 2)],
+				&accounts
+			),
+			BTreeMap::from([(addr(2), Vec::new())])
+		);
+		assert_eq!(
+			codes(
+				4,
+				&[authorization(7, 8, 0, 2), authorization(7, 9, 0, 2)],
+				&accounts
+			),
+			delegated(2, 8)
+		);
+	}
+
+	#[test]
+	fn fee_details_follow_geth() {
+		let fee = |gas_price, max_fee, tip| {
+			let details = fee_details(gas_price, max_fee, tip).unwrap();
+			(
+				details.max_fee_per_gas,
+				details.max_priority_fee_per_gas,
+				details.fee_cap,
+			)
+		};
+		let (seven, two) = (Some(U256::from(7)), Some(U256::from(2)));
+		assert_eq!(
+			fee(None, seven, None),
+			(seven, Some(U256::zero()), U256::from(7))
+		);
+		assert_eq!(fee(None, seven, two), (seven, two, U256::from(7)));
+		assert_eq!(fee(seven, None, None), (None, None, U256::from(7)));
+		// gasPrice with any EIP-1559 field is refused.
+		assert!(fee_details(seven, seven, None).is_err());
+		assert!(fee_details(seven, None, two).is_err());
+		assert!(fee_details(seven, seven, two).is_err());
+		assert_eq!(
+			fee(None, None, None),
+			(None, Some(U256::zero()), U256::zero())
 		);
 	}
 }

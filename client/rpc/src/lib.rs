@@ -42,7 +42,10 @@ pub use self::txpool::TxPool;
 pub use self::{
 	cache::{EthBlockDataCacheTask, EthTask},
 	debug::Debug,
-	eth::{format, pending, Carriers, EstimateGasAdapter, Eth, EthConfig, EthFilter},
+	eth::{
+		format, pending, Carriers, EstimateGasAdapter, Eth, EthConfig, EthFilter,
+		RequestAuthorization,
+	},
 	eth_pubsub::{EthPubSub, EthereumSubIdProvider},
 	logs_journal::{LogsJournal, LogsJournalConfig, LogsJournalEntry, LogsJournalError},
 	net::Net,
@@ -79,6 +82,18 @@ pub mod frontier_backend_client {
 	// Frontier
 	use fc_rpc_core::types::BlockNumberOrHash;
 
+	/// `System::Account` of an account the state does not hold yet, for an override to fund or
+	/// give a nonce: `AccountInfo<u32, pallet_balances::AccountData<u128>>` with one provider,
+	/// as the balances pallet creates an account.
+	fn new_account_info() -> Vec<u8> {
+		// `pallet_balances::ExtraFlags::default()`
+		const IS_NEW_LOGIC: u128 = 1 << 127;
+		// nonce, consumers, providers, sufficients; then free, reserved, frozen, flags
+		let mut item = (0u32, 0u32, 1u32, 0u32).encode();
+		item.extend((0u128, 0u128, 0u128, IS_NEW_LOGIC).encode());
+		item
+	}
+
 	/// Implements a default runtime storage override.
 	/// It assumes that the balances and nonces are stored in pallet `system.account`, and
 	/// have `nonce: Index` = `u32` for  and `free: Balance` = `u128`.
@@ -110,19 +125,24 @@ pub mod frontier_backend_client {
 			key.extend(blake2_128(&account_id));
 			key.extend(&account_id);
 
-			if let Ok(Some(item)) = client.storage(block, &StorageKey(key.clone())) {
-				let mut new_item = item.0;
-
-				if let Some(nonce) = nonce {
-					new_item.splice(0..4, nonce.low_u32().encode());
-				}
-
-				if let Some(balance) = balance {
-					new_item.splice(16..32, balance.low_u128().encode());
-				}
-
-				overlayed_changes.set_storage(key, Some(new_item));
+			if balance.is_none() && nonce.is_none() {
+				return;
 			}
+			let mut new_item = match client.storage(block, &StorageKey(key.clone())) {
+				Ok(Some(item)) => item.0,
+				Ok(None) => new_account_info(),
+				Err(_) => return,
+			};
+
+			if let Some(nonce) = nonce {
+				new_item.splice(0..4, nonce.low_u32().encode());
+			}
+
+			if let Some(balance) = balance {
+				new_item.splice(16..32, balance.low_u128().encode());
+			}
+
+			overlayed_changes.set_storage(key, Some(new_item));
 		}
 
 		fn into_account_id_bytes(address: H160) -> Vec<u8> {
@@ -163,19 +183,24 @@ pub mod frontier_backend_client {
 			key.extend(blake2_128(&account_id));
 			key.extend(&account_id);
 
-			if let Ok(Some(item)) = client.storage(block, &StorageKey(key.clone())) {
-				let mut new_item = item.0;
-
-				if let Some(nonce) = nonce {
-					new_item.splice(0..4, nonce.low_u32().encode());
-				}
-
-				if let Some(balance) = balance {
-					new_item.splice(16..32, balance.low_u128().encode());
-				}
-
-				overlayed_changes.set_storage(key, Some(new_item));
+			if balance.is_none() && nonce.is_none() {
+				return;
 			}
+			let mut new_item = match client.storage(block, &StorageKey(key.clone())) {
+				Ok(Some(item)) => item.0,
+				Ok(None) => new_account_info(),
+				Err(_) => return,
+			};
+
+			if let Some(nonce) = nonce {
+				new_item.splice(0..4, nonce.low_u32().encode());
+			}
+
+			if let Some(balance) = balance {
+				new_item.splice(16..32, balance.low_u128().encode());
+			}
+
+			overlayed_changes.set_storage(key, Some(new_item));
 		}
 
 		fn into_account_id_bytes(address: H160) -> Vec<u8> {

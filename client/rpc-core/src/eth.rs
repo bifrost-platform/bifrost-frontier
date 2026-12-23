@@ -200,6 +200,7 @@ pub trait EthApi {
 		&self,
 		request: TransactionRequest,
 		number_or_hash: Option<BlockNumberOrHash>,
+		state_overrides: Option<BTreeMap<H160, CallStateOverride>>,
 	) -> RpcResult<U256>;
 
 	/// Returns all pending transactions.

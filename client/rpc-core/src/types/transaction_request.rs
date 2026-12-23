@@ -23,7 +23,7 @@ use ethereum::{
 use ethereum_types::{H160, U256, U64};
 use serde::{Deserialize, Deserializer};
 
-use crate::types::Bytes;
+use crate::types::{Bytes, ExtraFields};
 
 /// Transaction request from the RPC.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -64,6 +64,11 @@ pub struct TransactionRequest {
 	/// EIP-2718 type
 	#[serde(rename = "type")]
 	pub transaction_type: Option<U256>,
+
+	/// Fields beyond the standard ones, for the node's `EthConfig` to read, such as
+	/// authorizations signed without ECDSA.
+	#[serde(flatten)]
+	pub other: ExtraFields,
 }
 
 /// Fix broken unit-test due to the `serde(rename_all = "camelCase")` attribute of type [ethereum::AccessListItem] has been deleted.
@@ -98,21 +103,63 @@ mod access_list_item_camelcase {
 	}
 }
 
-/// Serde support for AuthorizationListItem with camelCase field names
+/// Serde support for AuthorizationListItem with camelCase field names. Takes the standard form,
+/// hex quantities as viem and ethers send them, and the earlier one: `chainId` a number,
+/// `yParity` a bool.
 mod authorization_list_item_camelcase {
 	use ethereum::{eip2930::MalleableTransactionSignature, AuthorizationListItem};
-	use ethereum_types::{Address, H256};
-	use serde::{Deserialize, Deserializer};
+	use ethereum_types::{Address, H256, U256, U64};
+	use serde::{de::Error, Deserialize, Deserializer};
 
 	#[derive(Deserialize)]
 	#[serde(rename_all = "camelCase")]
 	struct AuthorizationListItemDef {
-		chain_id: u64,
+		chain_id: NumberOrQuantity,
 		address: Address,
-		nonce: ethereum_types::U256,
-		y_parity: bool,
-		r: H256,
-		s: H256,
+		nonce: U256,
+		y_parity: Parity,
+		r: Word,
+		s: Word,
+	}
+
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum NumberOrQuantity {
+		Number(u64),
+		Quantity(U64),
+	}
+
+	impl NumberOrQuantity {
+		fn get(self) -> u64 {
+			match self {
+				Self::Number(number) => number,
+				Self::Quantity(quantity) => quantity.as_u64(),
+			}
+		}
+	}
+
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Parity {
+		Bool(bool),
+		Number(NumberOrQuantity),
+	}
+
+	/// `r` or `s`: 32 bytes, or a quantity, which drops leading zeros.
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Word {
+		Bytes(H256),
+		Quantity(U256),
+	}
+
+	impl Word {
+		fn get(self) -> H256 {
+			match self {
+				Self::Bytes(bytes) => bytes,
+				Self::Quantity(quantity) => H256(quantity.to_big_endian()),
+			}
+		}
 	}
 
 	pub fn deserialize<'de, D>(
@@ -123,21 +170,33 @@ mod authorization_list_item_camelcase {
 	{
 		let auth_item_defs_opt: Option<Vec<AuthorizationListItemDef>> =
 			Option::deserialize(deserializer)?;
-		Ok(auth_item_defs_opt.map(|auth_item_defs| {
-			auth_item_defs
-				.into_iter()
-				.map(|auth_item_def| AuthorizationListItem {
-					chain_id: auth_item_def.chain_id,
-					address: auth_item_def.address,
-					nonce: auth_item_def.nonce,
-					signature: MalleableTransactionSignature {
-						odd_y_parity: auth_item_def.y_parity,
-						r: auth_item_def.r,
-						s: auth_item_def.s,
-					},
-				})
-				.collect()
-		}))
+		auth_item_defs_opt
+			.map(|auth_item_defs| {
+				auth_item_defs
+					.into_iter()
+					.map(|auth_item_def| {
+						let odd_y_parity = match auth_item_def.y_parity {
+							Parity::Bool(odd) => odd,
+							Parity::Number(number) => match number.get() {
+								0 => false,
+								1 => true,
+								_ => return Err(D::Error::custom("yParity must be 0 or 1")),
+							},
+						};
+						Ok(AuthorizationListItem {
+							chain_id: auth_item_def.chain_id.get(),
+							address: auth_item_def.address,
+							nonce: auth_item_def.nonce,
+							signature: MalleableTransactionSignature {
+								odd_y_parity,
+								r: auth_item_def.r.get(),
+								s: auth_item_def.s.get(),
+							},
+						})
+					})
+					.collect()
+			})
+			.transpose()
 	}
 }
 
@@ -320,6 +379,7 @@ impl From<TransactionRequest> for Option<TransactionMessage> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use ethereum_types::H256;
 	use serde_json::json;
 
 	#[test]
@@ -444,6 +504,69 @@ mod tests {
 				input: Some(Bytes::from(vec![0x12, 0x3a, 0xbc])),
 				data: Some(Bytes::from(vec![0x12, 0x3a, 0xbc])),
 			}
+		);
+	}
+
+	#[test]
+	fn test_deserialize_authorization_list_forms() {
+		let r = "0x00000000000000000000000000000000000000000000000000000000000012ab";
+		let s = "0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0";
+		let parse = |item: serde_json::Value| {
+			serde_json::from_value::<TransactionRequest>(json!({ "authorizationList": [item] }))
+				.map(|request| request.authorization_list.unwrap().remove(0))
+		};
+		// Standard form: hex quantities, `r` without its leading zeros (viem, ethers).
+		let standard = parse(json!({
+			"chainId": "0xbfc0", "address": "0x0505050505050505050505050505050505050505",
+			"nonce": "0x7", "yParity": "0x1", "r": "0x12ab", "s": s,
+		}))
+		.unwrap();
+		// The earlier form: `chainId` a number, `yParity` a bool, 32-byte `r` and `s`.
+		let earlier = parse(json!({
+			"chainId": 49088, "address": "0x0505050505050505050505050505050505050505",
+			"nonce": "0x7", "yParity": true, "r": r, "s": s,
+		}))
+		.unwrap();
+		assert_eq!(standard, earlier);
+		assert_eq!(standard.chain_id, 0xbfc0);
+		assert!(standard.signature.odd_y_parity);
+		assert_eq!(format!("{:?}", standard.signature.r), r);
+
+		let even = parse(json!({
+			"chainId": "0x0", "address": "0x0505050505050505050505050505050505050505",
+			"nonce": "0x0", "yParity": "0x0", "r": r, "s": s,
+		}))
+		.unwrap();
+		assert!(!even.signature.odd_y_parity);
+		// An odd number of digits, as `toQuantity` gives.
+		let odd = parse(json!({
+			"chainId": "0x0", "address": "0x0505050505050505050505050505050505050505",
+			"nonce": "0x0", "yParity": "0x0", "r": "0x12ab", "s": "0x2ab",
+		}))
+		.unwrap();
+		assert_eq!(odd.signature.s, H256::from_low_u64_be(0x2ab));
+		assert!(parse(json!({
+			"chainId": "0x1", "address": "0x0505050505050505050505050505050505050505",
+			"nonce": "0x0", "yParity": "0x2", "r": r, "s": s,
+		}))
+		.is_err());
+	}
+
+	#[test]
+	fn test_deserialize_keeps_extra_fields() {
+		let args = serde_json::from_value::<TransactionRequest>(json!({
+			"to": "0x13fe2d1d3665660d22ff9624b7be0551ee1ac91b",
+			"input": "0x123abc",
+			"pqAuthorizationList": [{ "chainId": "0x1" }],
+		}))
+		.unwrap();
+		assert_eq!(args.data.input, Some(Bytes::from(vec![0x12, 0x3a, 0xbc])));
+		assert_eq!(
+			args.other,
+			ExtraFields::from([(
+				"pqAuthorizationList".to_string(),
+				json!([{ "chainId": "0x1" }])
+			)])
 		);
 	}
 }

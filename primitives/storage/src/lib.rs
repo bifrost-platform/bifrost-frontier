@@ -25,6 +25,7 @@ pub mod constants {
 	/// Pallet Evm storage items
 	pub const PALLET_EVM: &[u8] = b"EVM";
 	pub const EVM_ACCOUNT_CODES: &[u8] = b"AccountCodes";
+	pub const EVM_ACCOUNT_CODES_METADATA: &[u8] = b"AccountCodesMetadata";
 	pub const EVM_ACCOUNT_STORAGES: &[u8] = b"AccountStorages";
 
 	/// Pallet Ethereum storage items

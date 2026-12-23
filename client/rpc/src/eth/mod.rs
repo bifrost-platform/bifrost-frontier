@@ -100,6 +100,24 @@ pub trait EthConfig<B: BlockT, C>: Send + Sync + 'static {
 	fn receipt_fields(_transaction: &EthereumTransaction) -> ExtraFields {
 		ExtraFields::new()
 	}
+
+	/// EIP-7702 authorizations that an `eth_call` or `eth_estimateGas` request carries in its
+	/// extra fields, whose authority is already known, such as ones signed by keys the runtime
+	/// checks itself. Both apply them as delegations, under a transaction's rules (chain id,
+	/// nonce, no other code), without a signature to check. An error refuses the request.
+	fn request_authorizations(_fields: &ExtraFields) -> Result<Vec<RequestAuthorization>, String> {
+		Ok(Vec::new())
+	}
+}
+
+/// An EIP-7702 authorization of a call request whose authority is known: see
+/// [`EthConfig::request_authorizations`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestAuthorization {
+	pub chain_id: u64,
+	pub address: H160,
+	pub nonce: U256,
+	pub authority: H160,
 }
 
 /// Where the extrinsics that carry some Ethereum transactions are.
@@ -829,8 +847,10 @@ where
 		&self,
 		request: TransactionRequest,
 		number_or_hash: Option<BlockNumberOrHash>,
+		state_overrides: Option<BTreeMap<H160, CallStateOverride>>,
 	) -> RpcResult<U256> {
-		self.estimate_gas(request, number_or_hash).await
+		self.estimate_gas(request, number_or_hash, state_overrides)
+			.await
 	}
 
 	// ########################################################################
