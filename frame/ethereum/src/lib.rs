@@ -658,6 +658,7 @@ impl<T: Config> Pallet<T> {
 			transaction,
 			None,
 			maybe_force_create_address,
+			Vec::new(),
 		)
 	}
 
@@ -665,17 +666,28 @@ impl<T: Config> Pallet<T> {
 	/// executing it with `evm_config` in place of `T::config()`. For a runtime that accepts
 	/// Ethereum transactions authorized another way: it must first check the transaction with
 	/// [`Self::validate_transaction_in_block_with_config`] and the same config.
+	///
+	/// `authorities` are EIP-7702 authorizations the runtime authorized another way, as
+	/// `(chain_id, address, nonce, authority)` (see `Runner::call_with_authorities`), applied
+	/// after the transaction's own. Only a call may carry them.
 	pub fn apply_transaction_with_config(
 		source: H160,
 		transaction: Transaction,
 		evm_config: evm::Config,
+		authorities: Vec<(U256, H160, U256, Option<H160>)>,
 	) -> DispatchResultWithPostInfo {
 		assert!(
 			fp_consensus::find_pre_log(&frame_system::Pallet::<T>::digest()).is_err(),
 			"pre log already exists; block is invalid",
 		);
-		Self::apply_validated_transaction_with_config(source, transaction, Some(evm_config), None)
-			.map(|(post_info, _)| post_info)
+		Self::apply_validated_transaction_with_config(
+			source,
+			transaction,
+			Some(evm_config),
+			None,
+			authorities,
+		)
+		.map(|(post_info, _)| post_info)
 	}
 
 	fn apply_validated_transaction_with_config(
@@ -683,9 +695,15 @@ impl<T: Config> Pallet<T> {
 		transaction: Transaction,
 		config: Option<evm::Config>,
 		maybe_force_create_address: Option<H160>,
+		authorities: Vec<(U256, H160, U256, Option<H160>)>,
 	) -> Result<(PostDispatchInfo, CallOrCreateInfo), DispatchErrorWithPostInfo> {
-		let (to, _, info) =
-			Self::execute(source, &transaction, config, maybe_force_create_address)?;
+		let (to, _, info) = Self::execute_with_authorities(
+			source,
+			&transaction,
+			config,
+			maybe_force_create_address,
+			authorities,
+		)?;
 
 		let transaction_hash = transaction.hash();
 		let transaction_index = Pending::<T>::count();
@@ -850,6 +868,23 @@ impl<T: Config> Pallet<T> {
 		config: Option<evm::Config>,
 		maybe_force_create_address: Option<H160>,
 	) -> Result<(Option<H160>, Option<H160>, CallOrCreateInfo), DispatchErrorWithPostInfo> {
+		Self::execute_with_authorities(
+			from,
+			transaction,
+			config,
+			maybe_force_create_address,
+			Vec::new(),
+		)
+	}
+
+	/// [`Self::execute`] plus `authorities`: see [`Self::apply_transaction_with_config`].
+	fn execute_with_authorities(
+		from: H160,
+		transaction: &Transaction,
+		config: Option<evm::Config>,
+		maybe_force_create_address: Option<H160>,
+		authorities: Vec<(U256, H160, U256, Option<H160>)>,
+	) -> Result<(Option<H160>, Option<H160>, CallOrCreateInfo), DispatchErrorWithPostInfo> {
 		let transaction_data: TransactionData = transaction.into();
 		let (weight_limit, proof_size_base_cost) = Self::transaction_weight(&transaction_data);
 		let is_transactional = true;
@@ -939,7 +974,19 @@ impl<T: Config> Pallet<T> {
 
 		match action {
 			ethereum::TransactionAction::Call(target) => {
-				let res = match T::Runner::call(
+				let authorization_list = authorization_list
+					.iter()
+					.map(|d| {
+						(
+							U256::from(d.chain_id),
+							d.address,
+							d.nonce,
+							d.authorizing_address().ok(),
+						)
+					})
+					.chain(authorities)
+					.collect();
+				let res = match T::Runner::call_with_authorities(
 					from,
 					target,
 					input,
@@ -972,6 +1019,11 @@ impl<T: Config> Pallet<T> {
 				Ok((Some(target), None, CallOrCreateInfo::Call(res)))
 			}
 			ethereum::TransactionAction::Create => {
+				if !authorities.is_empty() {
+					return Err(
+						sp_runtime::DispatchError::Other("authorizations need a call").into(),
+					);
+				}
 				let res = if let Some(force_address) = maybe_force_create_address {
 					match T::Runner::create_force_address(
 						from,

@@ -581,8 +581,6 @@ where
 		state_override: StateOverride,
 		config: &evm::Config,
 	) -> Result<CallInfo, RunnerError<Self::Error>> {
-		let measured_proof_size_before = get_proof_size().unwrap_or_default();
-
 		let authorization_list = authorization_list
 			.iter()
 			.map(|d| {
@@ -594,6 +592,45 @@ where
 				)
 			})
 			.collect::<Vec<(U256, sp_core::H160, U256, Option<sp_core::H160>)>>();
+		Self::call_with_authorities(
+			source,
+			target,
+			input,
+			value,
+			gas_limit,
+			max_fee_per_gas,
+			max_priority_fee_per_gas,
+			nonce,
+			access_list,
+			authorization_list,
+			is_transactional,
+			validate,
+			weight_limit,
+			proof_size_base_cost,
+			state_override,
+			config,
+		)
+	}
+
+	fn call_with_authorities(
+		source: H160,
+		target: H160,
+		input: Vec<u8>,
+		value: U256,
+		gas_limit: u64,
+		max_fee_per_gas: Option<U256>,
+		max_priority_fee_per_gas: Option<U256>,
+		nonce: Option<U256>,
+		access_list: Vec<(H160, Vec<H256>)>,
+		authorization_list: Vec<(U256, H160, U256, Option<H160>)>,
+		is_transactional: bool,
+		validate: bool,
+		weight_limit: Option<Weight>,
+		proof_size_base_cost: Option<u64>,
+		state_override: StateOverride,
+		config: &evm::Config,
+	) -> Result<CallInfo, RunnerError<Self::Error>> {
+		let measured_proof_size_before = get_proof_size().unwrap_or_default();
 
 		// Check if this call should be feeless (zero gas fee)
 		// Note: is_feeless is different from is_zero_balance_callable.

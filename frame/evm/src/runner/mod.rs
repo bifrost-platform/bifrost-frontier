@@ -71,6 +71,29 @@ pub trait Runner<T: Config> {
 		config: &evm::Config,
 	) -> Result<CallInfo, RunnerError<Self::Error>>;
 
+	/// [`Self::call`] with EIP-7702 authorizations as `(chain_id, address, nonce, authority)`,
+	/// for a runtime that checks their authority another way than by the ECDSA signature
+	/// `call` recovers it from. An authority of `None` skips the authorization, as an invalid
+	/// signature does. The EVM applies them as EIP-7702 does: chain id, nonce, gas, refunds.
+	fn call_with_authorities(
+		source: H160,
+		target: H160,
+		input: Vec<u8>,
+		value: U256,
+		gas_limit: u64,
+		max_fee_per_gas: Option<U256>,
+		max_priority_fee_per_gas: Option<U256>,
+		nonce: Option<U256>,
+		access_list: Vec<(H160, Vec<H256>)>,
+		authorization_list: Vec<(U256, H160, U256, Option<H160>)>,
+		is_transactional: bool,
+		validate: bool,
+		weight_limit: Option<Weight>,
+		proof_size_base_cost: Option<u64>,
+		state_override: StateOverride,
+		config: &evm::Config,
+	) -> Result<CallInfo, RunnerError<Self::Error>>;
+
 	fn create(
 		source: H160,
 		init: Vec<u8>,

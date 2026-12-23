@@ -873,3 +873,66 @@ fn eip7702_delegation_storage_meter_safety_check() {
 		);
 	});
 }
+
+/// Authorizations a runtime authorized itself go to the EVM with a transaction of another type:
+/// the EVM applies those with an authority and skips those without one.
+#[test]
+fn authorities_checked_by_the_runtime() {
+	let (pairs, mut ext) = new_test_ext_with_initial_balance(3, 10_000_000_000_000);
+	let (alice, bob, carol) = (&pairs[0], &pairs[1], &pairs[2]);
+	let target = H160::repeat_byte(0x11);
+	let transaction = |action| {
+		EIP1559UnsignedTransaction {
+			nonce: U256::zero(),
+			max_priority_fee_per_gas: U256::from(1),
+			max_fee_per_gas: U256::from(1),
+			gas_limit: U256::from(0x100000),
+			action,
+			value: U256::zero(),
+			input: vec![],
+		}
+		.sign(&alice.private_key, None)
+	};
+	let authorities = vec![
+		(
+			U256::from(ChainId::get()),
+			target,
+			U256::zero(),
+			Some(bob.address),
+		),
+		(
+			U256::from(ChainId::get()),
+			target,
+			U256::zero(),
+			None::<H160>,
+		),
+	];
+
+	ext.execute_with(|| {
+		assert_ok!(Ethereum::apply_transaction_with_config(
+			alice.address,
+			transaction(TransactionAction::Call(carol.address)),
+			<Test as pallet_evm::Config>::config().clone(),
+			authorities.clone(),
+		));
+		let delegation = [
+			evm::delegation::EIP_7702_DELEGATION_PREFIX,
+			target.as_bytes(),
+		]
+		.concat();
+		assert_eq!(
+			pallet_evm::AccountCodes::<Test>::get(bob.address),
+			delegation
+		);
+		assert_eq!(EVM::account_basic(&bob.address).0.nonce, U256::one());
+		assert!(pallet_evm::AccountCodes::<Test>::get(carol.address).is_empty());
+
+		assert!(Ethereum::apply_transaction_with_config(
+			alice.address,
+			transaction(TransactionAction::Create),
+			<Test as pallet_evm::Config>::config().clone(),
+			authorities,
+		)
+		.is_err());
+	});
+}
