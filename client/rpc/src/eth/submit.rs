@@ -259,28 +259,30 @@ where
 		};
 
 		let pool = || self.pool_extrinsics();
+		// `None` for a transaction with an invalid public key.
+		let senders: Vec<Option<H160>> = ethereum_txs
+			.iter()
+			.map(|tx| {
+				EC::pending_sender(tx).or_else(|| {
+					let pk = public_key(tx).ok()?;
+					Some(H160::from(H256::from(sp_crypto_hashing::keccak_256(&pk))))
+				})
+			})
+			.collect();
+		let known_senders: Vec<H160> = senders.iter().map(|s| s.unwrap_or_default()).collect();
 		let mut fields = EC::transaction_fields(
 			&self.client,
 			Carriers::Pool(best_block, &pool),
 			&ethereum_txs,
+			&known_senders,
 		)
 		.into_iter();
 		let transactions = ethereum_txs
 			.into_iter()
-			.filter_map(|tx| {
+			.zip(senders)
+			.filter_map(|(tx, sender)| {
 				let other = fields.next().unwrap_or_default();
-				let pubkey = match EC::pending_sender(&tx) {
-					Some(sender) => sender,
-					None => match public_key(&tx) {
-						Ok(pk) => H160::from(H256::from(sp_crypto_hashing::keccak_256(&pk))),
-						Err(_err) => {
-							// Skip transactions with invalid public keys
-							return None;
-						}
-					},
-				};
-
-				let mut transaction = Transaction::build_from(pubkey, &tx);
+				let mut transaction = Transaction::build_from(sender?, &tx);
 				transaction.other = other;
 				Some(transaction)
 			})

@@ -74,10 +74,16 @@ where
 		&self,
 		carriers: Carriers<'_, B>,
 		transaction: &EthereumTransaction,
+		sender: H160,
 	) -> ExtraFields {
-		EC::transaction_fields(&self.client, carriers, std::slice::from_ref(transaction))
-			.pop()
-			.unwrap_or_default()
+		EC::transaction_fields(
+			&self.client,
+			carriers,
+			std::slice::from_ref(transaction),
+			&[sender],
+		)
+		.pop()
+		.unwrap_or_default()
 	}
 
 	pub async fn transaction_by_hash(&self, hash: H256) -> RpcResult<Option<Transaction>> {
@@ -148,6 +154,7 @@ where
 						transaction.other = self.transaction_fields(
 							Carriers::Pool(best_block, &|| self.pool_extrinsics()),
 							&txn,
+							transaction.from,
 						);
 						return Ok(Some(transaction));
 					}
@@ -175,6 +182,7 @@ where
 				transaction.other = self.transaction_fields(
 					Carriers::Block(substrate_hash),
 					&block.transactions[index],
+					statuses[index].from,
 				);
 				Ok(Some(transaction))
 			}
@@ -203,8 +211,11 @@ where
 				{
 					let mut built =
 						transaction_build(transaction, Some(&block), Some(status), Some(base_fee));
-					built.other =
-						self.transaction_fields(Carriers::Block(substrate_hash), transaction);
+					built.other = self.transaction_fields(
+						Carriers::Block(substrate_hash),
+						transaction,
+						status.from,
+					);
 					Ok(Some(built))
 				} else {
 					Err(internal_err(format!("{index:?} is out of bounds")))
@@ -235,8 +246,11 @@ where
 				{
 					let mut built =
 						transaction_build(transaction, Some(&block), Some(status), Some(base_fee));
-					built.other =
-						self.transaction_fields(Carriers::Block(substrate_hash), transaction);
+					built.other = self.transaction_fields(
+						Carriers::Block(substrate_hash),
+						transaction,
+						status.from,
+					);
 					Ok(Some(built))
 				} else {
 					Err(internal_err(format!("{index:?} is out of bounds")))
@@ -437,7 +451,7 @@ where
 						ethereum::ReceiptV4::EIP7702(_) => U256::from(4),
 					},
 					alternative_fee_payment,
-					other: EC::receipt_fields(&block.transactions[index]),
+					other: EC::receipt_fields(&block.transactions[index], status.from),
 				}))
 			}
 			_ => Ok(None),

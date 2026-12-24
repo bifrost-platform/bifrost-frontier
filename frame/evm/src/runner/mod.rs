@@ -75,6 +75,7 @@ pub trait Runner<T: Config> {
 	/// for a runtime that checks their authority another way than by the ECDSA signature
 	/// `call` recovers it from. An authority of `None` skips the authorization, as an invalid
 	/// signature does. The EVM applies them as EIP-7702 does: chain id, nonce, gas, refunds.
+	/// With `must_pay`, a call that `FeelessCallFilter` rules feeless pays its fee.
 	fn call_with_authorities(
 		source: H160,
 		target: H160,
@@ -86,6 +87,7 @@ pub trait Runner<T: Config> {
 		nonce: Option<U256>,
 		access_list: Vec<(H160, Vec<H256>)>,
 		authorization_list: Vec<(U256, H160, U256, Option<H160>)>,
+		must_pay: bool,
 		is_transactional: bool,
 		validate: bool,
 		weight_limit: Option<Weight>,

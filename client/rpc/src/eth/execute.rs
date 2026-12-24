@@ -1689,6 +1689,10 @@ fn with_delegations<B: BlockT, A: EthereumRuntimeRPCApi<B>>(
 	Ok(overrides)
 }
 
+/// The longest `code` a state override may set: EIP-3860's init code limit, twice what a
+/// deployed contract may have (EIP-170).
+const MAX_CODE_OVERRIDE_LEN: usize = 2 * 24_576;
+
 /// What a delegated account's code starts with (EIP-7702); the delegate's address follows.
 const DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 
@@ -1716,7 +1720,8 @@ fn delegated_codes(
 			Entry::Vacant(entry) => {
 				let (mut nonce, code) = account(authorization.authority)?;
 				if authorization.authority == from {
-					nonce += U256::one();
+					// A state override can hold any nonce.
+					nonce = nonce.saturating_add(U256::one());
 				}
 				entry.insert((nonce, code))
 			}
@@ -1741,6 +1746,9 @@ fn delegated_codes(
 /// Geth-parity: `state` and `stateDiff` are mutually exclusive for any given
 /// account. Rather than silently merging them (which would hide a caller bug),
 /// reject the whole request with a descriptive error.
+///
+/// Bifrost: `code` is limited too, as every frame that runs it reads and analyses all of it for
+/// the gas of one call, and `eth_estimateGas` runs the request many times.
 fn validate_state_overrides(
 	state_overrides: &Option<BTreeMap<H160, CallStateOverride>>,
 ) -> RpcResult<()> {
@@ -1749,6 +1757,12 @@ fn validate_state_overrides(
 			if ov.state.is_some() && ov.state_diff.is_some() {
 				return Err(internal_err(format!(
 					"both `state` and `stateDiff` specified for account {address:?}; they are mutually exclusive"
+				)));
+			}
+			let code_len = ov.code.as_ref().map_or(0, |code| code.0.len());
+			if code_len > MAX_CODE_OVERRIDE_LEN {
+				return Err(internal_err(format!(
+					"`code` override for account {address:?} has {code_len} bytes; the limit is {MAX_CODE_OVERRIDE_LEN}"
 				)));
 			}
 		}
@@ -2004,6 +2018,22 @@ mod state_override_tests {
 		assert!(validate_state_overrides(&Some(overrides)).is_ok());
 	}
 
+	#[test]
+	fn validate_limits_the_code_length() {
+		let validate = |len| {
+			let code = CallStateOverride {
+				balance: None,
+				nonce: None,
+				code: Some(Bytes(vec![0; len])),
+				state: None,
+				state_diff: None,
+			};
+			validate_state_overrides(&Some(BTreeMap::from([(addr(0xaa), code)])))
+		};
+		assert!(validate(MAX_CODE_OVERRIDE_LEN).is_ok());
+		assert!(validate(MAX_CODE_OVERRIDE_LEN + 1).is_err());
+	}
+
 	// ---------- build_state_override_payload ----------
 
 	#[test]
@@ -2138,6 +2168,14 @@ mod state_override_tests {
 			nonce(4, &[authorization(7, 8, 5, 1), authorization(7, 9, 6, 1)]),
 			U256::from(7)
 		);
+	}
+
+	#[test]
+	fn an_overridden_nonce_at_the_maximum_applies_nothing() {
+		let codes = delegated_codes(7, addr(1), &[authorization(7, 8, 0, 1)], |_| {
+			Ok((U256::MAX, vec![]))
+		});
+		assert!(codes.unwrap().is_empty());
 	}
 
 	#[test]

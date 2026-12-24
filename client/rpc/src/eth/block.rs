@@ -82,7 +82,12 @@ where
 			..
 		} = self.block_info_by_eth_block_hash(hash).await?;
 
-		let fields = self.block_fields(block.as_ref(), full, Carriers::Block(substrate_hash));
+		let fields = self.block_fields(
+			block.as_ref(),
+			statuses.as_deref(),
+			full,
+			Carriers::Block(substrate_hash),
+		);
 		let mut rich_block =
 			match rich_block_or_none(block, statuses, Some(hash), full, base_fee, false) {
 				Some(rich_block) => rich_block,
@@ -124,7 +129,12 @@ where
 		let block_hash = block
 			.as_ref()
 			.map(|block| H256::from(keccak_256(&rlp::encode(&block.header))));
-		let fields = self.block_fields(block.as_ref(), full, Carriers::Block(substrate_hash));
+		let fields = self.block_fields(
+			block.as_ref(),
+			statuses.as_deref(),
+			full,
+			Carriers::Block(substrate_hash),
+		);
 		let mut rich_block =
 			match rich_block_or_none(block, statuses, block_hash, full, base_fee, false) {
 				Some(rich_block) => rich_block,
@@ -176,8 +186,12 @@ where
 		match (block, statuses) {
 			(Some(block), Some(statuses)) => {
 				let pool = || self.pool_extrinsics();
-				let fields =
-					self.block_fields(Some(&block), full, Carriers::Pool(best_hash, &pool));
+				let fields = self.block_fields(
+					Some(&block),
+					Some(&statuses),
+					full,
+					Carriers::Pool(best_hash, &pool),
+				);
 				let mut rich_block = rich_block_build(
 					block,
 					statuses.into_iter().map(Option::Some).collect(),
@@ -197,12 +211,14 @@ where
 	fn block_fields(
 		&self,
 		block: Option<&ethereum::BlockV3>,
+		statuses: Option<&[TransactionStatus]>,
 		full: bool,
 		carriers: Carriers<'_, B>,
 	) -> Vec<ExtraFields> {
-		match block {
-			Some(block) if full => {
-				EC::transaction_fields(&self.client, carriers, &block.transactions)
+		match (block, statuses) {
+			(Some(block), Some(statuses)) if full => {
+				let senders: Vec<_> = statuses.iter().map(|status| status.from).collect();
+				EC::transaction_fields(&self.client, carriers, &block.transactions, &senders)
 			}
 			_ => Vec::new(),
 		}

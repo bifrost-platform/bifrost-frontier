@@ -991,18 +991,18 @@ pub trait FeelessCallFilter {
 }
 
 /// Bifrost: `(is_zero_balance_callable, is_feeless)` of a call, as `F` rules them. A call that
-/// would be feeless but carries an EIP-7702 authorization list is neither, so that it pays for
-/// its authorizations.
+/// would be feeless but `must_pay` is neither: one that carries an EIP-7702 authorization list,
+/// or one whose signature the runtime checks for a fee, so that it pays for them.
 pub fn fee_exemptions<F: FeelessCallFilter>(
 	caller: H160,
 	target: Option<H160>,
 	input: &[u8],
 	gas_limit: U256,
 	base_fee: U256,
-	has_authorizations: bool,
+	must_pay: bool,
 ) -> (bool, bool) {
 	let is_feeless = F::is_feeless(caller, target, input);
-	if is_feeless && has_authorizations {
+	if is_feeless && must_pay {
 		return (false, false);
 	}
 	(

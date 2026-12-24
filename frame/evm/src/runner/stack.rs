@@ -592,6 +592,8 @@ where
 				)
 			})
 			.collect::<Vec<(U256, sp_core::H160, U256, Option<sp_core::H160>)>>();
+		// Bifrost: as in `fee_exemptions`, authorizations make a feeless call pay.
+		let must_pay = !authorization_list.is_empty();
 		Self::call_with_authorities(
 			source,
 			target,
@@ -603,6 +605,7 @@ where
 			nonce,
 			access_list,
 			authorization_list,
+			must_pay,
 			is_transactional,
 			validate,
 			weight_limit,
@@ -623,6 +626,7 @@ where
 		nonce: Option<U256>,
 		access_list: Vec<(H160, Vec<H256>)>,
 		authorization_list: Vec<(U256, H160, U256, Option<H160>)>,
+		must_pay: bool,
 		is_transactional: bool,
 		validate: bool,
 		weight_limit: Option<Weight>,
@@ -637,9 +641,8 @@ where
 		// is_zero_balance_callable is used for pool validation to skip balance checks
 		// (e.g., for ERC20 fee users), while is_feeless is used here to determine
 		// if gas should actually be zero.
-		// Bifrost: as in `fee_exemptions`, authorizations make a feeless call pay.
-		let is_feeless = authorization_list.is_empty()
-			&& T::FeelessCallFilter::is_feeless(source, Some(target), &input);
+		let is_feeless =
+			!must_pay && T::FeelessCallFilter::is_feeless(source, Some(target), &input);
 		let effective_max_fee_per_gas = if is_feeless {
 			Some(U256::zero())
 		} else {

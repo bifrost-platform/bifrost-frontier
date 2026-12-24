@@ -530,16 +530,18 @@ impl<T: Config> Pallet<T> {
 		origin: H160,
 		transaction: &Transaction,
 	) -> TransactionValidity {
-		Self::validate_transaction_in_pool_with_config(origin, transaction, T::config())
+		Self::validate_transaction_in_pool_with_config(origin, transaction, T::config(), false)
 	}
 
 	/// The pool checks of a `transact` transaction, with `evm_config` in place of `T::config()`.
 	/// For a runtime that accepts Ethereum transactions authorized another way and charges
-	/// extra intrinsic gas for it.
+	/// extra intrinsic gas for it. With `must_pay`, a call that `FeelessCallFilter` rules feeless
+	/// is checked as any other.
 	pub fn validate_transaction_in_pool_with_config(
 		origin: H160,
 		transaction: &Transaction,
 		evm_config: &evm::Config,
+		must_pay: bool,
 	) -> TransactionValidity {
 		let transaction_data: TransactionData = transaction.into();
 		let transaction_nonce = transaction_data.nonce;
@@ -563,7 +565,7 @@ impl<T: Config> Pallet<T> {
 				&transaction_data.input,
 				transaction_data.gas_limit,
 				base_fee,
-				!transaction_data.authorization_list.is_empty(),
+				must_pay || !transaction_data.authorization_list.is_empty(),
 			);
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(
@@ -659,13 +661,14 @@ impl<T: Config> Pallet<T> {
 			None,
 			maybe_force_create_address,
 			Vec::new(),
+			false,
 		)
 	}
 
 	/// Applies `transaction` from `source` as `transact` does (block record, receipt, logs),
 	/// executing it with `evm_config` in place of `T::config()`. For a runtime that accepts
 	/// Ethereum transactions authorized another way: it must first check the transaction with
-	/// [`Self::validate_transaction_in_block_with_config`] and the same config.
+	/// [`Self::validate_transaction_in_block_with_config`], the same config and `must_pay`.
 	///
 	/// `authorities` are EIP-7702 authorizations the runtime authorized another way, as
 	/// `(chain_id, address, nonce, authority)` (see `Runner::call_with_authorities`), applied
@@ -675,6 +678,7 @@ impl<T: Config> Pallet<T> {
 		transaction: Transaction,
 		evm_config: evm::Config,
 		authorities: Vec<(U256, H160, U256, Option<H160>)>,
+		must_pay: bool,
 	) -> DispatchResultWithPostInfo {
 		assert!(
 			fp_consensus::find_pre_log(&frame_system::Pallet::<T>::digest()).is_err(),
@@ -686,6 +690,7 @@ impl<T: Config> Pallet<T> {
 			Some(evm_config),
 			None,
 			authorities,
+			must_pay,
 		)
 		.map(|(post_info, _)| post_info)
 	}
@@ -696,6 +701,7 @@ impl<T: Config> Pallet<T> {
 		config: Option<evm::Config>,
 		maybe_force_create_address: Option<H160>,
 		authorities: Vec<(U256, H160, U256, Option<H160>)>,
+		must_pay: bool,
 	) -> Result<(PostDispatchInfo, CallOrCreateInfo), DispatchErrorWithPostInfo> {
 		let (to, _, info) = Self::execute_with_authorities(
 			source,
@@ -703,6 +709,7 @@ impl<T: Config> Pallet<T> {
 			config,
 			maybe_force_create_address,
 			authorities,
+			must_pay,
 		)?;
 
 		let transaction_hash = transaction.hash();
@@ -874,6 +881,7 @@ impl<T: Config> Pallet<T> {
 			config,
 			maybe_force_create_address,
 			Vec::new(),
+			false,
 		)
 	}
 
@@ -884,6 +892,7 @@ impl<T: Config> Pallet<T> {
 		config: Option<evm::Config>,
 		maybe_force_create_address: Option<H160>,
 		authorities: Vec<(U256, H160, U256, Option<H160>)>,
+		must_pay: bool,
 	) -> Result<(Option<H160>, Option<H160>, CallOrCreateInfo), DispatchErrorWithPostInfo> {
 		let transaction_data: TransactionData = transaction.into();
 		let (weight_limit, proof_size_base_cost) = Self::transaction_weight(&transaction_data);
@@ -985,7 +994,8 @@ impl<T: Config> Pallet<T> {
 						)
 					})
 					.chain(authorities)
-					.collect();
+					.collect::<Vec<_>>();
+				let must_pay = must_pay || !authorization_list.is_empty();
 				let res = match T::Runner::call_with_authorities(
 					from,
 					target,
@@ -997,6 +1007,7 @@ impl<T: Config> Pallet<T> {
 					nonce,
 					access_list,
 					authorization_list,
+					must_pay,
 					is_transactional,
 					validate,
 					weight_limit,
@@ -1096,14 +1107,16 @@ impl<T: Config> Pallet<T> {
 		origin: H160,
 		transaction: &Transaction,
 	) -> Result<(), TransactionValidityError> {
-		Self::validate_transaction_in_block_with_config(origin, transaction, T::config())
+		Self::validate_transaction_in_block_with_config(origin, transaction, T::config(), false)
 	}
 
 	/// [`Self::validate_transaction_in_block`] with `evm_config` in place of `T::config()`.
+	/// For `must_pay` see [`Self::validate_transaction_in_pool_with_config`].
 	pub fn validate_transaction_in_block_with_config(
 		origin: H160,
 		transaction: &Transaction,
 		evm_config: &evm::Config,
+		must_pay: bool,
 	) -> Result<(), TransactionValidityError> {
 		let transaction_data: TransactionData = transaction.into();
 		let (weight_limit, proof_size_base_cost) = Self::transaction_weight(&transaction_data);
@@ -1126,7 +1139,7 @@ impl<T: Config> Pallet<T> {
 				&transaction_data.input,
 				transaction_data.gas_limit,
 				base_fee,
-				!transaction_data.authorization_list.is_empty(),
+				must_pay || !transaction_data.authorization_list.is_empty(),
 			);
 
 		let _ = CheckEvmTransaction::<InvalidTransactionWrapper>::new(

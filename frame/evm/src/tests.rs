@@ -2838,7 +2838,7 @@ mod state_override_test {
 }
 
 #[test]
-fn feeless_call_with_authorizations_pays() {
+fn feeless_call_that_must_pay_pays() {
 	/// Every call is feeless.
 	struct Feeless;
 	impl FeelessCallFilter for Feeless {
@@ -2859,14 +2859,14 @@ fn feeless_call_with_authorizations_pays() {
 			false
 		}
 	}
-	fn exemptions<F: FeelessCallFilter>(has_authorizations: bool) -> (bool, bool) {
+	fn exemptions<F: FeelessCallFilter>(must_pay: bool) -> (bool, bool) {
 		fee_exemptions::<F>(
 			H160::zero(),
 			None,
 			&[],
 			U256::zero(),
 			U256::zero(),
-			has_authorizations,
+			must_pay,
 		)
 	}
 

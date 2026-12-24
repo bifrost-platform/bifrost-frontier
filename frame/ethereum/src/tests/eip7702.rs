@@ -914,6 +914,7 @@ fn authorities_checked_by_the_runtime() {
 			transaction(TransactionAction::Call(carol.address)),
 			<Test as pallet_evm::Config>::config().clone(),
 			authorities.clone(),
+			false,
 		));
 		let delegation = [
 			evm::delegation::EIP_7702_DELEGATION_PREFIX,
@@ -932,6 +933,7 @@ fn authorities_checked_by_the_runtime() {
 			transaction(TransactionAction::Create),
 			<Test as pallet_evm::Config>::config().clone(),
 			authorities,
+			false,
 		)
 		.is_err());
 	});

@@ -86,18 +86,22 @@ pub trait EthConfig<B: BlockT, C>: Send + Sync + 'static {
 	}
 
 	/// Fields to add to the RPC objects of `transactions`, in order: see [`ExtraFields`]. The
-	/// extrinsics that carry them are those of `carriers`. Returning fewer maps than
-	/// transactions, or none, adds nothing to the rest.
+	/// extrinsics that carry them are those of `carriers`. `senders` are the transactions'
+	/// senders: as the runtime recorded them for a block's transactions, as the pool views show
+	/// them for a pool's. Returning fewer maps than transactions, or none, adds nothing to the
+	/// rest.
 	fn transaction_fields(
 		_client: &C,
 		_carriers: Carriers<'_, B>,
 		_transactions: &[EthereumTransaction],
+		_senders: &[H160],
 	) -> Vec<ExtraFields> {
 		Vec::new()
 	}
 
-	/// Fields to add to the receipt of `transaction`: see [`ExtraFields`].
-	fn receipt_fields(_transaction: &EthereumTransaction) -> ExtraFields {
+	/// Fields to add to the receipt of `transaction`, which the runtime recorded as sent by
+	/// `sender`: see [`ExtraFields`].
+	fn receipt_fields(_transaction: &EthereumTransaction, _sender: H160) -> ExtraFields {
 		ExtraFields::new()
 	}
 
